@@ -60,10 +60,12 @@ A space has `retention` (default 90 days) and `compactEvery` (default one day). 
 ## Client tables
 
 ```sql
-CREATE TABLE IF NOT EXISTS _outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, col TEXT);
+CREATE TABLE IF NOT EXISTS _outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, col TEXT, source TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value);
-CREATE TABLE IF NOT EXISTS _seen ("table" TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY ("table", id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _seen ("table" TEXT NOT NULL, id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', PRIMARY KEY ("table", id)) WITHOUT ROWID;
 ```
+
+`source` is `''` everywhere in a database that syncs one server, and the server a row belongs to in one that syncs several ([Sources](#sources)). A database made before the column existed gains it at migrate with `ALTER TABLE ... ADD COLUMN source TEXT NOT NULL DEFAULT ''`.
 
 `_seen` holds the key of every live row a snapshot in progress has delivered. It is empty between snapshots. The client's migrate creates it. It is not part of the schema's client DDL or of a generated `SyncSchema.swift`, since no trigger names it.
 
@@ -94,6 +96,27 @@ CREATE TRIGGER IF NOT EXISTS _ob_u_<t>_<c> AFTER UPDATE OF <c> ON <t>
 ```
 
 The outbox stores no values. At push time the client reads the current row, so a column edited five times offline is sent once with its latest value.
+
+## Sources
+
+One client database can sync several servers, each the owner of its own rows, as when every user's data lives on a server of their own and a device holds its user's rows next to the rows other users share with it. The app's schema then names, for every table, the **source column**: a `TEXT NOT NULL` column whose value says which server the row belongs to (`defineSchema({ sources })`, `SyncTable.source` in Swift). A source is that value, a non-empty string the app chooses, such as a user id. The wire protocol does not change: a server never learns that its client syncs others.
+
+- **Each source is one client over the shared database.** It has its own cursor, space, snapshot and refresh, stored in `_meta` under the usual key followed by `:` and the source (`cursor:<source>`, `space:<source>`, `after:<source>`, `snapshot_head:<source>`, `refresh:<source>`, `seen:<source>`). `client` and `applying` stay one per database.
+- **A write goes to the server its row names.** The triggers of a sourced table record the row's source with each change, so they are named `_os_*` and replace the `_ob_*` triggers a database had before:
+
+  ```sql
+  CREATE TRIGGER IF NOT EXISTS _os_i_<t> AFTER INSERT ON <t>
+    WHEN coalesce((SELECT value FROM _meta WHERE key = 'applying'), 0) = 0
+    BEGIN INSERT INTO _outbox ("table", id, op, col, source) VALUES ('<t>', NEW.id, 'insert', NULL, NEW.<source column>); END;
+  ```
+
+  and the same for delete (`OLD.<source column>`) and each column's update. A source collects, acks and clears only the outbox rows that carry it. Sequence numbers stay one series per database, so each server sees a growing subset of them, which is all the replay rule needs. A write to a source the device does not sync waits in the outbox.
+
+- **A server answers its own rows only.** A pulled live row whose source column is not the source it came from is not stored, a stored row is never overwritten by another source's row of the same id, and a tombstone deletes only a row of its own source. So an id belongs to the source that first brought it, and no server can change or remove another's rows on the device.
+- **A snapshot's end is scoped the same way.** `_seen` rows carry the source that delivered them, a first page empties only its own, and the last page deletes, among the rows whose source column is this source, those neither seen nor queued.
+- **Forgetting a source** deletes its rows, its outbox and `_seen` rows and its `_meta` keys in one transaction with `applying` set, so nothing is captured and the server keeps its rows: what a device does when a server stops sharing with it.
+- **A schema that grows** is migrated once for the database, and every source it has a cursor for pulls the grown tables again ([Refresh](#refresh)).
+- **A database that gains sources** had one cursor and an outbox without them. At migrate each queued write takes the source of the row it names and stays queued, a queued delete, whose row and source are gone, is dropped, and the unsourced `_meta` keys go, so every source starts with a snapshot. The rows already there stay until the snapshot of their source says they are gone.
 
 ## Coalescing the outbox into writes
 
@@ -177,6 +200,8 @@ In one transaction, in ascending `seq` order (the server sorts the batch, since 
 6. For every rejected, skipped or replayed write, the current server row or tombstone for its `(table, id)` is included in `rows` whatever its `seq`, so the client replaces the value the server did not take. A replay gets one because the response that said whether the write landed, and with which row, never reached the client. A row whose `_changes` entry was compacted comes back as a tombstone.
 
 Then the pull (below), then compaction when due.
+
+A reader's view decides the rows of a pull (`View.sees`), and may hold a tombstone back (`View.forgets`) when its id says the row was never the reader's, as an id that starts with another reader's does. Every other tombstone goes out: the server no longer knows whose a deleted row was, and deleting a row it never had costs a client nothing.
 
 Conflicts resolve as column-level last write to arrive. A delete beats a later patch. A rejected write is dropped by the client; the server's row comes back in the same response if it changed since the cursor.
 
@@ -337,4 +362,4 @@ The client applies a message with `from` as a delta with `acked` 0, in one trans
 
 ## What the Bend model covers
 
-`spec/sync.bend` models the server over opaque naturals: tables, ids, columns and values are `Nat`, `_changes` is the model's `changes`, `_clients` is `clients`, `_meta.horizon` is `horizon`. `apply` is one write; `applyBatch` sorts by seq and folds `apply`; `compact(s, h)` is compaction to horizon `h`; `pull(s, cursor)` answers `Snapshot{rows, head}` below the horizon (or at cursor 0) and `Delta{items, head}` above; `pullPage(s, after, n)` is one snapshot page. The client side is `applyPull` (no outbox skip) and `collect(client, local, outbox)`, the coalescing rule over `Entry{seq, table, id, op}`. `spec/vectors.json` is generated from the model's JavaScript build and replayed through the TypeScript core in `packages/core/spec.test.ts`, including compaction at a fixed write, an outbox through `collect` and one batch, and pages taken while writes land followed by a delta. The model's `applyPull` replaces the client's rows with a snapshot's. The clients reach the same rows by upserting and deleting what the snapshot lacked, which the vectors check. Refresh is outside the model, as views and space identity are: it is a snapshot of some tables followed by a delta the model already has. Revision 1 is outside it too, the snapshot by id included: the model's snapshot is every live row, and a client that keeps the rows whose ids it is sent ends with the same rows. It changes which of the model's rows a response or a socket carries to a reader that already holds the others, never the server state a write leaves or the rows a client ends with, which `packages/core/sync.test.ts` and the Swift tests check per rule. A page ended by `pageChars` is outside it as well: `pullPage(s, after, n)` ends a page on its row count alone, and a snapshot cut at other rows is the same rows over more pages, each starting after the last. The model's `head` is the head as [The head](#the-head) derives it.
+`spec/sync.bend` models the server over opaque naturals: tables, ids, columns and values are `Nat`, `_changes` is the model's `changes`, `_clients` is `clients`, `_meta.horizon` is `horizon`. `apply` is one write; `applyBatch` sorts by seq and folds `apply`; `compact(s, h)` is compaction to horizon `h`; `pull(s, cursor)` answers `Snapshot{rows, head}` below the horizon (or at cursor 0) and `Delta{items, head}` above; `pullPage(s, after, n)` is one snapshot page. The client side is `applyPull` (no outbox skip) and `collect(client, local, outbox)`, the coalescing rule over `Entry{seq, table, id, op}`. `spec/vectors.json` is generated from the model's JavaScript build and replayed through the TypeScript core in `packages/core/spec.test.ts`, including compaction at a fixed write, an outbox through `collect` and one batch, and pages taken while writes land followed by a delta. The model's `applyPull` replaces the client's rows with a snapshot's. The clients reach the same rows by upserting and deleting what the snapshot lacked, which the vectors check. Refresh is outside the model, as views and space identity are: it is a snapshot of some tables followed by a delta the model already has. Revision 1 is outside it too, the snapshot by id included: the model's snapshot is every live row, and a client that keeps the rows whose ids it is sent ends with the same rows. It changes which of the model's rows a response or a socket carries to a reader that already holds the others, never the server state a write leaves or the rows a client ends with, which `packages/core/sync.test.ts` and the Swift tests check per rule. A page ended by `pageChars` is outside it as well: `pullPage(s, after, n)` ends a page on its row count alone, and a snapshot cut at other rows is the same rows over more pages, each starting after the last. Sources are outside it too: each source is the modelled client over its own rows. The model's `head` is the head as [The head](#the-head) derives it.
