@@ -23,7 +23,7 @@ public final class SyncClient {
     @ObservationIgnored private let database: DatabasePool
     @ObservationIgnored private let store: SyncStore
     @ObservationIgnored private let endpoint: URL
-    @ObservationIgnored private let token: @Sendable () -> String?
+    @ObservationIgnored private let token: @Sendable () async -> String?
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let headers: [String: String]
     @ObservationIgnored private let beforePush: (@Sendable () async throws -> Void)?
@@ -46,20 +46,24 @@ public final class SyncClient {
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var monitor: NWPathMonitor?
 
-    /// `headers` go on every sync request, such as the app's own client header. `beforePush` runs before a sync that
-    /// sends writes, such as to upload files the rows name, so a reader never sees a row before what it points at; a
-    /// throw fails the sync, which retries like any other failure, and the writes wait.
+    /// `source` is the source this client syncs, which a schema with sources requires: the rows whose source column
+    /// holds it go to and come from `endpoint`, and other clients over the same database sync the rest. `token` is
+    /// asked before each request, so it can answer a short-lived token it renews; nil means signed out. `headers` go
+    /// on every sync request, such as the app's own client header. `beforePush` runs before a sync that sends writes,
+    /// such as to upload files the rows name, so a reader never sees a row before what it points at; a throw fails the
+    /// sync, which retries like any other failure, and the writes wait.
     public init(
         database: DatabasePool,
         schema: SyncSchema,
         endpoint: URL,
-        token: @escaping @Sendable () -> String?,
+        source: String? = nil,
+        token: @escaping @Sendable () async -> String?,
         session: URLSession = .shared,
         headers: [String: String] = [:],
         beforePush: (@Sendable () async throws -> Void)? = nil
     ) {
         self.database = database
-        store = SyncStore(schema: schema)
+        store = SyncStore(schema: schema, source: source)
         self.endpoint = endpoint
         self.token = token
         self.session = session
@@ -80,7 +84,7 @@ public final class SyncClient {
         let store = store
         let (client, cursor, paging) = try database.write { db in
             try store.migrate(db)
-            return (try store.meta("client", db) ?? "", try store.cursor(db), try store.snapshot(db) != nil)
+            return (try store.clientID(db), try store.cursor(db), try store.snapshot(db) != nil)
         }
         clientID = client
         head = cursor
@@ -88,8 +92,8 @@ public final class SyncClient {
         guard outbox == nil else { return }
         outbox = ValueObservation
             .tracking { db in
-                let row = try Row.fetchOne(db, sql: "SELECT count(*) AS count, coalesce(max(seq), 0) AS top FROM _outbox")!
-                return Outbox(count: row["count"], top: row["top"])
+                let (count, top) = try store.outbox(db)
+                return Outbox(count: count, top: top)
             }
             .removeDuplicates()
             .start(in: database, scheduling: .immediate) { [log] error in
@@ -130,9 +134,23 @@ public final class SyncClient {
         let store = store
         let client = try await database.write { db in
             try store.reset(db)
-            return try store.meta("client", db) ?? ""
+            return try store.clientID(db)
         }
         clientID = client
+        cleared()
+    }
+
+    /// Waits for a sync in flight, then drops this client's source from the database: its rows, its queued writes and
+    /// its cursor, as when the source stops sharing with this device. Call it stopped.
+    public func forget() async throws {
+        guard !running else { throw SyncSchemaError(description: "stop() the sync client before forget(): a running loop would pull the rows back") }
+        await chain?.value
+        let store = store
+        try await database.write { try store.forget($0) }
+        cleared()
+    }
+
+    private func cleared() {
         head = 0
         liveHead = 0
         rejected = []
@@ -163,7 +181,7 @@ public final class SyncClient {
     }
 
     private func performSync() async {
-        guard let token = token() else {
+        guard let token = await token() else {
             unauthorized()
             return
         }
@@ -173,8 +191,13 @@ public final class SyncClient {
             var collected = try await database.read { try store.collect($0) }
             if !collected.writes.isEmpty, let beforePush { try await beforePush() }
             while true {
-                let (client, writes) = (clientID, collected.writes)
-                let request = try await database.read { try store.request(client: client, writes: writes, $0) }
+                let writes = collected.writes
+                // Read with the request: another source's client over this database may have minted a new id.
+                let (client, request) = try await database.read { db in
+                    let client = try store.clientID(db)
+                    return (client, try store.request(client: client, writes: writes, db))
+                }
+                clientID = client
                 let response = try await post(request, token: token)
                 if !collected.writes.isEmpty, response.acked > collected.sent {
                     try await adoptNewClientID(acked: response.acked, sent: collected.sent)
@@ -319,7 +342,7 @@ public final class SyncClient {
         return Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {
-                guard let socket = self?.openSocket() else { return }
+                guard let socket = await self?.openSocket() else { return }
                 let connected = await Self.listen(to: socket, onOpen: onOpen, onHead: onHead)
                 do {
                     guard let self else { return }
@@ -340,11 +363,11 @@ public final class SyncClient {
         }
     }
 
-    private func openSocket() -> URLSessionWebSocketTask {
+    private func openSocket() async -> URLSessionWebSocketTask {
         var components = URLComponents(url: endpoint.appending(path: "live"), resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "http" ? "ws" : "wss"
         var request = URLRequest(url: components.url!)
-        if let token = token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if let token = await token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let task = session.webSocketTask(with: request)
         socket = task
         task.resume()

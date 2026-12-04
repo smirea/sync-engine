@@ -13,7 +13,16 @@ export type SyncClientOptions = {
   schema: Schema;
   /** The server's base URL, such as `http://127.0.0.1:1234`. */
   endpoint: string;
-  token?: string;
+  /**
+   * The source this client syncs, which a schema with sources requires: the rows whose source column holds it go to
+   * and come from `endpoint`, and other clients over the same database sync the rest.
+   */
+  source?: string;
+  /**
+   * The bearer for every request. A function is asked before each one, so it can answer a short-lived token it
+   * renews; its throw fails that sync like a network error.
+   */
+  token?: string | (() => string | Promise<string>);
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   WebSocket?: typeof WebSocket;
@@ -63,7 +72,14 @@ export type SyncClient = {
    * it stopped, as before another user signs in.
    */
   reset(): Promise<void>;
+  /**
+   * Waits for a sync in flight, then drops this client's source from the database (`Client.forget`) and tells
+   * `onChange`. Call it stopped, as when the source stops sharing with this device.
+   */
+  forget(): Promise<void>;
   clientId(): string;
+  /** Writes of this client's source that the server has not acknowledged. */
+  pending(): number;
 };
 
 const REJECTED_KEPT = 20;
@@ -88,7 +104,9 @@ const MAX_BACKOFF_MS = 15_000;
 const DIRTY_MS = 100;
 
 export function createSyncClient(options: SyncClientOptions): SyncClient {
-  const core = createClient(options.driver, options.schema);
+  const core = createClient(options.driver, options.schema, options.source);
+  const bearer = async () =>
+    typeof options.token === "function" ? await options.token() : options.token;
   const fetchFn = options.fetch ?? globalThis.fetch;
   const Socket = options.WebSocket ?? globalThis.WebSocket;
   const maxBackoff = options.maxBackoff ?? MAX_BACKOFF_MS;
@@ -119,12 +137,13 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   };
 
   async function post(writes: Write[]): Promise<SyncResponse> {
+    const token = await bearer();
     const reply = await fetchFn(`${options.endpoint}/sync`, {
       method: "POST",
       headers: {
         ...options.headers,
         "content-type": "application/json",
-        ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(core.request(writes)),
     });
@@ -226,11 +245,22 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function connect(state: Live) {
-    const url = `${options.endpoint.replace(/^http/, "ws")}/live`;
-    const socket = new Socket(
-      url,
-      options.token ? [LIVE_PROTOCOL, `bearer.${options.token}`] : [LIVE_PROTOCOL],
+    if (typeof options.token !== "function") return open(state, options.token);
+    // No socket yet, so the tick pulls over HTTP until the token arrives; a token that cannot be had is tried again
+    // like a socket that closed.
+    void bearer().then(
+      (token) => {
+        if (live === state && !state.socket) open(state, token);
+      },
+      () => {
+        if (live === state && !state.socket) drop(state);
+      },
     );
+  }
+
+  function open(state: Live, token: string | undefined) {
+    const url = `${options.endpoint.replace(/^http/, "ws")}/live`;
+    const socket = new Socket(url, token ? [LIVE_PROTOCOL, `bearer.${token}`] : [LIVE_PROTOCOL]);
     state.socket = socket;
     socket.addEventListener("open", () => {
       state.heard = true;
@@ -371,9 +401,29 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       for (const listener of listeners) listener(tables);
       announce();
     },
+    async forget() {
+      ready();
+      if (live)
+        throw new Error(
+          "stop() the sync client before forget(): a running loop would pull the rows back",
+        );
+      while (run.kind !== "idle") await run.done.catch(() => {});
+      rejected = [];
+      lastError = null;
+      unauthorized = false;
+      snapshotRows = 0;
+      touched.clear();
+      const tables = core.forget();
+      if (tables.size) for (const listener of listeners) listener(tables);
+      announce();
+    },
     clientId() {
       ready();
       return core.clientId();
+    },
+    pending() {
+      ready();
+      return core.pending();
     },
   };
 
@@ -391,3 +441,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     };
   }
 }
+
+export {
+  createSyncSources,
+  type Source,
+  type SyncSources,
+  type SyncSourcesOptions,
+} from "./sources.ts";

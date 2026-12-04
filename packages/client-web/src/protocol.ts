@@ -1,9 +1,17 @@
 import type { SqlValue, SyncResponse } from "../../core/src/index.ts";
-import type { SyncStatus } from "../../client/src/index.ts";
+import type { Source, SyncStatus } from "../../client/src/index.ts";
 
 export type Statement = { sql: string; params?: SqlValue[] };
 export type QueryResult = { columns: string[]; rows: SqlValue[][] };
-export type WebSyncStatus = SyncStatus & { clientId: string; host: boolean };
+/**
+ * With a sourced schema the status is every source's folded into one (`pending` summed, `live` only when all are),
+ * and `sources` holds each one's own.
+ */
+export type WebSyncStatus = SyncStatus & {
+  clientId: string;
+  host: boolean;
+  sources?: Record<string, SyncStatus>;
+};
 export type ErrorCode =
   | "already-open"
   | "open-failed"
@@ -26,9 +34,11 @@ export class SyncWebError extends Error {
 type Commands = {
   exec: { input: { sql: string; params: SqlValue[] }; output: QueryResult };
   batch: { input: { statements: Statement[] }; output: QueryResult[] };
-  sync: { input: Record<never, never>; output: SyncResponse };
+  /** `source` names the one to sync in a sourced schema; without it every source syncs and the answer is null. */
+  sync: { input: { source?: string }; output: SyncResponse | null };
   status: { input: Record<never, never>; output: WebSyncStatus };
   setToken: { input: { token: string | null }; output: null };
+  setSources: { input: { sources: Source[] }; output: null };
   reset: { input: Record<never, never>; output: null };
   close: { input: Record<never, never>; output: null };
 };
@@ -45,7 +55,7 @@ export type Reply<K extends Kind = Kind> = K extends Kind
   : never;
 export type Change = { kind: "change"; tables: string[] };
 /** The host's sync status after each sync settles, for every tab. */
-export type StatusChange = { kind: "sync-status"; status: SyncStatus };
+export type StatusChange = { kind: "sync-status"; status: SyncStatus; source?: string };
 export type ToTab = Reply | Change | StatusChange;
 export type Bus =
   | { kind: "call"; from: string; call: Call<HostKind> }
@@ -54,4 +64,5 @@ export type Bus =
   | StatusChange
   | { kind: "host" }
   | { kind: "hello" }
-  | { kind: "token"; token: string | null | undefined };
+  | { kind: "token"; token: string | null | undefined }
+  | { kind: "sources"; sources: Source[] };

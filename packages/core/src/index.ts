@@ -10,5 +10,12 @@ export {
   type SpaceOptions,
   type View,
 } from "./space.ts";
-export { createClient, type Applied, type Client, type SnapshotProgress } from "./client.ts";
+export {
+  createClient,
+  migrateClient,
+  resetClient,
+  type Applied,
+  type Client,
+  type SnapshotProgress,
+} from "./client.ts";
 export { bearerToken, handleSync, LIVE_PROTOCOL, SyncRequestSchema, withBearer } from "./http.ts";
