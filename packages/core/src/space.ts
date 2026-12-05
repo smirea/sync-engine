@@ -38,12 +38,16 @@ export type SpaceHooks<C> = {
 };
 
 /**
- * One reader's slice of the space. `sees` decides each live row of a pull. Tombstones always pass: the reader deletes a
- * row it never had at no cost, and the server no longer knows whose the row was. `expand` runs on a delta before the
- * filter and answers rows to add, such as the rows a new grant opened or tombstones for the rows a lost grant closed.
+ * One reader's slice of the space. `sees` decides each live row of a pull. A tombstone passes unless `forgets` refuses
+ * it: the reader deletes a row it never had at no cost, and the server no longer knows whose the row was, so only an
+ * id that says so itself, such as one that starts with its reader, can be held back. `expand` runs on a delta before
+ * the filter and answers rows to add, such as the rows a new grant opened or tombstones for the rows a lost grant
+ * closed.
  */
 export type View = {
   sees(table: string, values: Values): boolean;
+  /** Whether a tombstone goes to the reader. Without it every tombstone does. */
+  forgets?(table: string, id: string): boolean;
   expand?(rows: readonly PulledRow[]): PulledRow[];
 };
 
@@ -249,8 +253,8 @@ export function createSpace<C = void>(
   /**
    * The reader's rows: a live row it does not see is dropped, or becomes a tombstone when `hide` names it, as for a
    * refused write. A dropped row does not count as sent, so a tombstone `expand` adds for it later still goes out, as
-   * for a row that changed in the same delta that took the reader's grant away. Other readers' rows never go out as
-   * tombstones: their ids can name users and grants.
+   * for a row that changed in the same delta that took the reader's grant away. Other readers' live rows never go out
+   * as tombstones: their ids can name users and grants.
    */
   function filtered(
     view: View,
@@ -262,7 +266,10 @@ export function createSpace<C = void>(
     for (const row of rows) {
       const key = rowKey(row.table, row.id);
       if (sent.has(key)) continue;
-      if (row.deleted || view.sees(row.table, row.values)) out.push(row);
+      const passes = row.deleted
+        ? (view.forgets?.(row.table, row.id) ?? true)
+        : view.sees(row.table, row.values);
+      if (passes) out.push(row);
       else if (hide.has(key)) out.push({ table: row.table, id: row.id, deleted: 1 });
       else continue;
       sent.add(key);

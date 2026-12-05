@@ -8,7 +8,8 @@ import { bunSqlite } from "../bun-sqlite/src/index.ts";
 import { serve } from "../bun-server/src/index.ts";
 import { createSyncClient } from "../client/src/index.ts";
 import type { QueryResult, WebSyncStatus } from "./src/index.ts";
-import { schema } from "./test/schema.ts";
+import { bearerToken } from "../core/src/index.ts";
+import { schema, sourcedSchema } from "./test/schema.ts";
 
 // The browser-runtime exception that the `tests` skill allows: the web client's sync runs only in a page, a worker
 // and OPFS. These cases drive that API through `window.tab`, never the UI, and run as their own CI job, never in a hook.
@@ -19,6 +20,8 @@ type Tab = {
     exec(sql: string): Promise<QueryResult>;
     batch(statements: { sql: string; params: unknown[] }[]): Promise<unknown>;
     setToken(token: string | null): Promise<void>;
+    setSources(sources: { id: string; endpoint: string }[]): Promise<void>;
+    sync(source?: string): Promise<unknown>;
   };
   changes: { tables: string[] }[];
   statuses: WebSyncStatus[];
@@ -157,6 +160,53 @@ describe.each(browsers)("%s", (name, browserType) => {
       await until(async () => (await rows(a)).length === 2 && (await rows(b)).length === 2);
       expect(await rows(a)).toEqual(two);
       expect(await rows(b)).toEqual(two);
+    }),
+    30_000,
+  );
+
+  test(
+    "a sourced database syncs each server's rows with that server alone, under its own token, and drops a server no longer listed",
+    logged(async () => {
+      const { context, open } = await setup();
+      const owner = async (id: string) => {
+        const driver = bunSqlite(":memory:");
+        const server = serve({
+          driver,
+          schema: sourcedSchema,
+          authorize: (request) => bearerToken(request) === `session:${id}`,
+          port: 0,
+        });
+        cleanup.push(() => server.stop(true));
+        const stored = () => driver.exec("SELECT id FROM owned ORDER BY id").map((row) => row.id);
+        return { source: { id, endpoint: `http://127.0.0.1:${server.port}` }, stored };
+      };
+      const [ann, bob] = [await owner("ann"), await owner("bob")];
+      const local = (page: Page) =>
+        page.evaluate(async () =>
+          (await window.tab.db.exec("SELECT id FROM owned ORDER BY id")).rows.map((row) => row[0]),
+        );
+      const a = await open(context, "&sourced=1");
+      await a.evaluate(
+        async ([sources]) => {
+          await window.tab.db.setSources(sources!);
+          await window.tab.db.setToken("session");
+          await window.tab.db.exec(
+            "INSERT INTO owned (id, owner, title) VALUES ('a1', 'ann', 'a'), ('b1', 'bob', 'b')",
+          );
+        },
+        [[ann.source, bob.source]],
+      );
+      await until(() => ann.stored().length === 1 && bob.stored().length === 1);
+      expect([ann.stored(), bob.stored()]).toEqual([["a1"], ["b1"]]);
+
+      // A second tab learns the servers from the host and reads the same rows.
+      const b = await open(context, "&sourced=1");
+      expect(await local(b)).toEqual(["a1", "b1"]);
+
+      await b.evaluate(([sources]) => window.tab.db.setSources(sources!), [[ann.source]]);
+      await until(async () => (await local(a)).length === 1);
+      expect(await local(a)).toEqual(["a1"]);
+      expect(bob.stored()).toEqual(["b1"]);
     }),
     30_000,
   );
