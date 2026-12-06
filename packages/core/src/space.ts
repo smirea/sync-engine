@@ -1,4 +1,10 @@
-import { migrate } from "./schema.ts";
+import { isQuotaExceededError } from "./errors.ts";
+import {
+  isMissingMetaTableError,
+  migrate,
+  migrateServerEngine,
+  serverSchemaFingerprint,
+} from "./schema.ts";
 import { rowKey, upsert } from "./sql.ts";
 import type {
   After,
@@ -58,15 +64,30 @@ export type ServerWrite =
   | { table: string; id: string; op: "put" | "patch"; values: Values }
   | { table: string; id: string; op: "delete" };
 
+/**
+ * Server-only schema, indexes, and idempotent seed migrations owned by the app and gated by `space.migrate()`'s single
+ * `_meta['server_schema']` fingerprint check so cold wakes cost one primary-key lookup.
+ */
+export type ServerMigration = {
+  /** Stable identifier for the app's server-only schema, indexes, and seed version. */
+  descriptor: string;
+  /** Runs inside `space.migrate()`'s transaction after synced and engine tables exist. */
+  apply(driver: SqlDriver, server: ServerWriter): void;
+};
+
 export type SpaceOptions<C = void> = {
   hooks?: SpaceHooks<C>;
-  /** Milliseconds a tombstone and its log row stay before compaction may drop them. Default 30 days. */
+  /** Milliseconds a tombstone stays before compaction may drop it. Default 30 days. */
   retention?: number;
   /** Milliseconds between compactions, checked at the end of every sync. Default one hour. */
   compactEvery?: number;
   /** Most rows in one protocol 2 snapshot page. Default 1000. */
   pageSize?: number;
   now?: () => number;
+  /** Optional app-owned server tables, indexes, and versioned seeds run inside `migrate()`. */
+  serverMigration?: ServerMigration;
+  /** Called after a committed transaction advances `head` (sync, write, change, or migration seed). */
+  onHead?: (head: number) => void;
 };
 
 export type Space<C = void> = {
@@ -88,7 +109,7 @@ export type Space<C = void> = {
    * client `server`: the app's derived rows outside a sync, such as grants recomputed after a share changes.
    */
   change<T>(fn: (server: ServerWriter) => T): T;
-  /** Drops tombstones and log rows older than `retention`, moves the horizon up to them and returns it. */
+  /** Drops tombstones older than `retention`, moves the horizon up to them and returns it. */
   compact(): number;
   head(): number;
   dump(): Record<string, Row[]>;
@@ -170,6 +191,13 @@ export function createSpace<C = void>(
   if (retention < 0 || compactEvery < 0)
     throw new Error("retention and compactEvery must not be negative");
 
+  const fingerprint = serverSchemaFingerprint(schema, options.serverMigration?.descriptor);
+
+  let txDepth = 0;
+  let txHead: number | null = null;
+  let txHeadStart: number | null = null;
+  let txHeadDirty = false;
+
   const meta = (key: string) => {
     const row = driver.exec("SELECT value FROM _meta WHERE key = ?", [key])[0];
     if (!row) throw new Error("space is not migrated");
@@ -179,6 +207,75 @@ export function createSpace<C = void>(
     driver.exec("UPDATE _meta SET value = ? WHERE key = ?", [value, key]);
   const spaceId = () =>
     String(driver.exec("SELECT value FROM _meta WHERE key = 'space'")[0]!.value);
+
+  const readHead = (): number => {
+    if (txDepth > 0 && txHead !== null) return txHead;
+    const value = meta("head");
+    if (txDepth > 0) {
+      txHead = value;
+      txHeadStart = value;
+    }
+    return value;
+  };
+
+  const nextSeq = (): number => {
+    const seq = readHead() + 1;
+    if (txDepth > 0) {
+      txHead = seq;
+      txHeadDirty = true;
+    } else {
+      setMeta("head", seq);
+    }
+    return seq;
+  };
+
+  function withTx<T>(fn: () => T): T {
+    const outer = txDepth === 0;
+    let notifyHead: number | null = null;
+    const result = driver.transaction(() => {
+      txDepth++;
+      try {
+        const value = fn();
+        if (outer && txHeadDirty && txHead !== null) {
+          setMeta("head", txHead);
+          if (txHeadStart === null || txHead > txHeadStart) notifyHead = txHead;
+          txHeadDirty = false;
+        }
+        return value;
+      } finally {
+        txDepth--;
+        if (outer) {
+          txHead = null;
+          txHeadStart = null;
+          txHeadDirty = false;
+        }
+      }
+    });
+    if (notifyHead !== null) options.onHead?.(notifyHead);
+    return result;
+  }
+
+  function loadSyncMeta() {
+    const rows = driver.exec(
+      "SELECT key, value FROM _meta WHERE key IN ('head', 'horizon', 'compacted_at', 'space')",
+    );
+    const map = new Map<string, SqlValue>();
+    for (const row of rows) map.set(String(row.key), row.value!);
+    if (!map.has("head") || !map.has("horizon") || !map.has("compacted_at") || !map.has("space")) {
+      throw new Error("space is not migrated");
+    }
+    const head = Number(map.get("head"));
+    if (txDepth > 0 && txHead === null) {
+      txHead = head;
+      txHeadStart = head;
+    }
+    return {
+      head: txHead ?? head,
+      horizon: Number(map.get("horizon")),
+      compactedAt: Number(map.get("compacted_at")),
+      space: String(map.get("space")),
+    };
+  }
 
   const live = (table: Table, row: Row): PulledRow => ({
     table: table.name,
@@ -270,46 +367,44 @@ export function createSpace<C = void>(
     return out;
   }
 
-  function compactNow(): number {
+  function compactNow(currentHorizon?: number): number {
     const at = now();
-    const stale = driver.exec("SELECT max(seq) AS seq FROM _log WHERE at < ?", [at - retention])[0]
-      ?.seq;
-    const horizon = Math.max(meta("horizon"), Number(stale ?? 0));
-    driver.exec("DELETE FROM _changes WHERE deleted = 1 AND seq <= ?", [horizon]);
-    driver.exec("DELETE FROM _log WHERE seq <= ?", [horizon]);
-    setMeta("horizon", horizon);
+    const cutoff = at - retention;
+    // `seq + 0` defeats SQLite's reverse-scan MIN/MAX heuristic on `_changes_seq`, which would otherwise scan every
+    // live row when no tombstone is expired, keeping the query on the covering partial index `_changes_deleted_at`.
+    const expired = driver.exec(
+      "SELECT max(seq + 0) AS seq FROM _changes WHERE deleted = 1 AND deleted_at < ?",
+      [cutoff],
+    )[0]?.seq;
+    let horizon = currentHorizon ?? meta("horizon");
+    if (expired !== null && expired !== undefined) {
+      horizon = Math.max(horizon, Number(expired));
+      driver.exec("DELETE FROM _changes WHERE deleted = 1 AND deleted_at < ?", [cutoff]);
+      setMeta("horizon", horizon);
+    }
     setMeta("compacted_at", at);
     return horizon;
   }
 
-  const touch = (
-    by: string,
-    write: Pick<Write, "table" | "id" | "op">,
-    deleted: 0 | 1,
-    log: Values | null,
-  ) => {
-    const seq = meta("head") + 1;
-    setMeta("head", seq);
+  const touch = (write: Pick<Write, "table" | "id" | "op">, deleted: 0 | 1) => {
+    const seq = nextSeq();
+    const deletedAt = deleted === 1 ? now() : null;
     driver.exec(
-      'INSERT INTO _changes ("table", id, seq, deleted) VALUES (?, ?, ?, ?) ON CONFLICT("table", id) DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted',
-      [write.table, write.id, seq, deleted],
-    );
-    driver.exec(
-      'INSERT INTO _log (seq, at, client, "table", id, op, "values") VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [seq, now(), by, write.table, write.id, write.op, log && JSON.stringify(log)],
+      'INSERT INTO _changes ("table", id, seq, deleted, deleted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT("table", id) DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, deleted_at = excluded.deleted_at',
+      [write.table, write.id, seq, deleted, deletedAt],
     );
   };
 
   /** Runs a checked write. Answers whether it counted. */
-  const apply = (by: string, table: Table, write: Write): boolean => {
+  const apply = (table: Table, write: Write): boolean => {
     switch (write.op) {
       case "delete":
         driver.exec(`DELETE FROM ${table.name} WHERE id = ?`, [write.id]);
-        touch(by, write, 1, null);
+        touch(write, 1);
         return true;
       case "put":
         upsert(driver, table.name, write.id, write.values);
-        touch(by, write, 0, write.values);
+        touch(write, 0);
         return true;
       case "patch": {
         const names = Object.keys(write.values);
@@ -319,7 +414,7 @@ export function createSpace<C = void>(
             [...names.map((n) => write.values[n]!), write.id],
           );
         }
-        touch(by, write, 0, write.values);
+        touch(write, 0);
         return true;
       }
     }
@@ -347,6 +442,7 @@ export function createSpace<C = void>(
     try {
       outcome = hooks.admit!(write, context);
     } catch (error) {
+      if (isQuotaExceededError(error)) throw error;
       return `admit failed: ${error instanceof Error ? error.message : String(error)}`;
     }
     if (outcome === null || typeof outcome === "string") return outcome;
@@ -357,11 +453,10 @@ export function createSpace<C = void>(
   }
 
   /**
-   * Applies writes in the given order as `client` and answers the refusals. The head advances in `_meta` as each write
-   * counts, so the derived writes of `landed` follow on from it.
+   * Applies writes in the given order and answers the refusals. The transaction-local head advances as each write
+   * counts, so the derived writes of `landed` follow on from it and `_meta.head` is written once at commit.
    */
   function applyAll(
-    client: string,
     writes: readonly Write[],
     context: C,
   ): { rejected: Rejected[]; skipped: { table: string; id: string }[] } {
@@ -381,7 +476,7 @@ export function createSpace<C = void>(
         continue;
       }
       if (!outcome) skipped.push({ table: write.table, id: write.id });
-      else if (apply(client, table!, outcome)) counted.push(outcome);
+      else if (apply(table!, outcome)) counted.push(outcome);
     }
 
     if (counted.length && hooks.landed) hooks.landed(counted, context, writer);
@@ -395,7 +490,7 @@ export function createSpace<C = void>(
       const write = { seq: 0, table: name, id, op, values: values ?? {} } as Write;
       const outcome = checked(table, write);
       if (typeof outcome === "string") throw new Error(`${name} ${id}: ${outcome}`);
-      if (outcome) apply(SERVER_CLIENT, table, outcome);
+      if (outcome) apply(table, outcome);
     };
     return {
       put: (table, id, values) => derived("put", table, id, values),
@@ -405,7 +500,8 @@ export function createSpace<C = void>(
   })();
 
   function sync(request: SyncRequest, context: C): SyncResponse {
-    return driver.transaction(() => {
+    return withTx(() => {
+      const syncMeta = loadSyncMeta();
       const acked = Number(
         driver.exec("SELECT seq FROM _clients WHERE client = ?", [request.client])[0]?.seq ?? 0,
       );
@@ -420,7 +516,9 @@ export function createSpace<C = void>(
         last = write.seq;
         fresh.push(write);
       }
-      const { rejected, skipped } = applyAll(request.client, fresh, context);
+      const { rejected, skipped } = fresh.length
+        ? applyAll(fresh, context)
+        : { rejected: [], skipped: [] };
 
       if (last !== acked) {
         driver.exec(
@@ -428,9 +526,8 @@ export function createSpace<C = void>(
           [request.client, last],
         );
       }
-      const head = meta("head");
-
-      const space = spaceId();
+      const head = readHead();
+      const space = syncMeta.space;
       // A cursor counts only in the space that issued it, so one from another space would skip rows: it gets a snapshot
       // like cursor 0, from the first page, since an `after` it carries is another space's too. The client stores this
       // space with the first page, so its next pages match and advance.
@@ -446,12 +543,25 @@ export function createSpace<C = void>(
         after !== null ||
         request.cursor === 0 ||
         request.cursor > head ||
-        request.cursor < meta("horizon");
+        request.cursor < syncMeta.horizon;
       // A refresh rides on a cursor that is good for a delta: the client keeps that cursor and pulls the delta once
       // the tables are in. A cursor that gets a full snapshot gets it from the first page, whatever the refresh says.
       const refresh = request.protocol === 2 && !full ? request.refresh : undefined;
       const scope = refresh && schema.tables.filter((table) => refresh.tables.includes(table.name));
       const snapshotting = full || scope !== undefined;
+
+      // Empty pull at current head: no writes arrived and no row in `_changes` has `seq > head`, so skip both
+      // `_changes` and the app view hook while preserving the client's real `acked` and periodic compaction.
+      if (request.writes.length === 0 && !snapshotting && request.cursor === head) {
+        if (now() - syncMeta.compactedAt > compactEvery) compactNow(syncMeta.horizon);
+        const response: SyncResponse = { head, acked: last, rejected: [], snapshot: false, rows: [] };
+        if (paged) {
+          response.next = null;
+          response.space = space;
+        }
+        return response;
+      }
+
       const page = scope
         ? snapshot(scope, refresh!.after ?? null, pageSize)
         : full
@@ -472,7 +582,7 @@ export function createSpace<C = void>(
         response.space = space;
       }
       if (scope) response.tables = scope.map((table) => table.name);
-      if (now() - meta("compacted_at") > compactEvery) compactNow();
+      if (now() - syncMeta.compactedAt > compactEvery) compactNow(syncMeta.horizon);
       return response;
     });
   }
@@ -480,39 +590,51 @@ export function createSpace<C = void>(
   function write(writes: readonly ServerWrite[], context: C, { atomic = false } = {}) {
     const run = () => {
       const { rejected } = applyAll(
-        SERVER_CLIENT,
         writes.map((write) => ({ ...write, seq: 0 }) as Write),
         context,
       );
       if (atomic && rejected.length) throw new Refused(rejected);
-      return { rejected, head: meta("head") };
+      return { rejected, head: readHead() };
     };
     try {
-      return driver.transaction(run);
+      return withTx(run);
     } catch (error) {
-      if (error instanceof Refused) return { rejected: error.rejected, head: meta("head") };
+      if (error instanceof Refused) return { rejected: error.rejected, head: readHead() };
       throw error;
     }
   }
 
   return {
     migrate() {
-      driver.transaction(() => {
+      let current: string | null = null;
+      try {
+        const row = driver.exec("SELECT value FROM _meta WHERE key = 'server_schema'")[0];
+        current = row ? String(row.value) : null;
+      } catch (error) {
+        if (!isMissingMetaTableError(error)) throw error;
+      }
+      if (current === fingerprint) return;
+      withTx(() => {
         migrate(driver, schema, "server");
+        migrateServerEngine(driver, now());
         driver.exec(
           "INSERT OR IGNORE INTO _meta (key, value) VALUES ('head', 0), ('horizon', 0), ('compacted_at', 0)",
         );
         driver.exec("INSERT OR IGNORE INTO _meta (key, value) VALUES ('space', ?)", [
           crypto.randomUUID(),
         ]);
+        options.serverMigration?.apply(driver, writer);
+        driver.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('server_schema', ?)", [
+          fingerprint,
+        ]);
       });
     },
     space: spaceId,
     sync,
     write,
-    change: (fn) => driver.transaction(() => fn(writer)),
-    compact: () => driver.transaction(compactNow),
-    head: () => meta("head"),
+    change: (fn) => withTx(() => fn(writer)),
+    compact: () => withTx(() => compactNow()),
+    head: readHead,
     dump: () =>
       Object.fromEntries(
         schema.tables.map((table) => [

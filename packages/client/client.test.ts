@@ -12,6 +12,7 @@ import {
 } from "../core/src/index.ts";
 import {
   createSyncClient,
+  QuotaCooldownError,
   type SyncClient,
   type SyncClientOptions,
   type SyncStatus,
@@ -374,7 +375,103 @@ describe("createSyncClient", () => {
       cursor: 0,
       lastError: null,
       unauthorized: false,
+      pausedUntil: null,
       rejected: [],
     });
+  });
+
+  test("a quota 503 persists Retry-After across restarts, gates all triggers, and resumes after cooldown", async () => {
+    const db = bunSqlite(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 6, 20, 0, 0) };
+    let requests = 0;
+    const { fetch: okFetch } = server();
+    let mode: "quota-seconds" | "quota-date" | "quota-malformed" | "ok" = "quota-seconds";
+    const controlled = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      if (mode === "quota-seconds") {
+        return new Response("tripped", {
+          status: 503,
+          headers: { "Retry-After": "120", "X-Quota-Tripped": "2026-12-06" },
+        });
+      }
+      if (mode === "quota-date") {
+        const until = new Date(clock.now + 300_000).toUTCString();
+        return new Response("tripped", {
+          status: 503,
+          headers: { "Retry-After": until, "X-Quota-Tripped": "2026-12-06" },
+        });
+      }
+      if (mode === "quota-malformed") {
+        return new Response("tripped", {
+          status: 503,
+          headers: { "Retry-After": "not-a-date", "X-Quota-Tripped": "2026-12-06" },
+        });
+      }
+      return okFetch(input, init);
+    }) as typeof fetch;
+
+    const make = () => {
+      const c = createSyncClient({
+        driver: db,
+        schema,
+        endpoint: "http://sync.test",
+        fetch: controlled,
+        WebSocket: sockets().Socket,
+        now: () => clock.now,
+        cooldownJitterMs: () => 0,
+      });
+      c.migrate();
+      cleanup.push(() => c.stop());
+      return c;
+    };
+
+    const first = make();
+    insert(db, "n1", "keep me");
+    await expect(first.sync()).rejects.toThrow(QuotaCooldownError);
+    expect(requests).toBe(1);
+    expect(first.status().pausedUntil).toBe(clock.now + 120_000);
+    expect(first.status().pending).toBe(1);
+
+    // Manual sync during cooldown hits zero network calls and preserves outbox.
+    await expect(first.sync()).rejects.toThrow(QuotaCooldownError);
+    expect(requests).toBe(1);
+    first.stop();
+
+    // Cold restart on the same DB reads persisted not_before and still blocks.
+    const restarted = make();
+    expect(restarted.status().pausedUntil).toBe(clock.now + 120_000);
+    await expect(restarted.sync()).rejects.toThrow(QuotaCooldownError);
+    expect(requests).toBe(1);
+
+    // Once clock passes notBefore, sync resumes and pushes the preserved outbox.
+    clock.now += 120_000;
+    mode = "ok";
+    const ok = await restarted.sync();
+    expect(requests).toBe(2);
+    expect(ok.acked).toBe(1);
+    expect(restarted.status()).toMatchObject({ pending: 0, pausedUntil: null, lastError: null });
+
+    // HTTP-date Retry-After parses accurately.
+    mode = "quota-date";
+    await expect(restarted.sync()).rejects.toThrow(QuotaCooldownError);
+    expect(restarted.status().pausedUntil).toBe(clock.now + 300_000);
+
+    // Malformed Retry-After with X-Quota-Tripped falls back to next UTC midnight.
+    clock.now += 300_000;
+    mode = "quota-malformed";
+    await expect(restarted.sync()).rejects.toThrow(QuotaCooldownError);
+    expect(restarted.status().pausedUntil).toBe(Date.UTC(2026, 11, 7, 0, 0, 0));
+  });
+
+  test("an ordinary 503 without Retry-After or X-Quota-Tripped does not enter persistent cooldown", async () => {
+    let calls = 0;
+    const flaky = peer((async () => {
+      calls++;
+      return new Response("down", { status: 503 });
+    }) as unknown as typeof fetch);
+    await expect(flaky.client.sync()).rejects.toThrow("503");
+    expect(flaky.client.status().pausedUntil).toBeNull();
+    await expect(flaky.client.sync()).rejects.toThrow("503");
+    expect(calls).toBe(2);
   });
 });

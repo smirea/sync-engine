@@ -1,12 +1,15 @@
 import {
   createClient,
   LIVE_PROTOCOL,
+  QuotaCooldownError,
   type Rejected,
   type Schema,
   type SqlDriver,
   type SyncResponse,
   type Write,
 } from "../../core/src/index.ts";
+
+export { QuotaCooldownError };
 
 export type SyncClientOptions = {
   driver: SqlDriver;
@@ -17,7 +20,7 @@ export type SyncClientOptions = {
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   WebSocket?: typeof WebSocket;
-  /** Milliseconds between periodic syncs while started. */
+  /** Milliseconds between periodic syncs while started. Default 5 minutes. */
   interval?: number;
   /**
    * Runs before a sync that sends writes, such as to upload files the rows name so a reader never sees a row before
@@ -29,6 +32,10 @@ export type SyncClientOptions = {
    * which an open socket is pinged and a closed one pulls over HTTP, so an outage costs at most this per side.
    */
   maxBackoff?: number;
+  /** Clock used for `Retry-After` cooldowns. Defaults to `Date.now`. */
+  now?: () => number;
+  /** Random jitter (ms) added after a quota `Retry-After` window. Defaults to `0..60_000`. */
+  cooldownJitterMs?: () => number;
 };
 
 export type SyncStatus = {
@@ -44,6 +51,8 @@ export type SyncStatus = {
    * token costs one request.
    */
   unauthorized: boolean;
+  /** Epoch milliseconds until which sync is paused after a quota `Retry-After`, else null. */
+  pausedUntil: number | null;
   /** The last 20 writes the server refused, newest first. The server dropped them, so this is their only trace. */
   rejected: Rejected[];
 };
@@ -85,7 +94,31 @@ type Live = {
 
 const FIRST_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 15_000;
+const DEFAULT_POLL_INTERVAL_MS = 300_000;
 const DIRTY_MS = 100;
+const DAY_MS = 86_400_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function nextUtcMidnightMs(nowMs: number): number {
+  return (Math.floor(nowMs / DAY_MS) + 1) * DAY_MS;
+}
+
+function parseCooldownUntil(reply: Response, nowMs: number, jitterMs: number): number | null {
+  if (reply.status !== 503 && reply.status !== 429) return null;
+  const tripped = reply.headers.get("x-quota-tripped")?.trim() ?? "";
+  const retryAfter = reply.headers.get("retry-after")?.trim() ?? "";
+  if (!tripped && !retryAfter) return null;
+  const jitter = Math.max(0, Math.trunc(jitterMs));
+  if (/^\d+$/.test(retryAfter)) {
+    return nowMs + Number(retryAfter) * 1000 + jitter;
+  }
+  if (retryAfter) {
+    const parsed = Date.parse(retryAfter);
+    if (Number.isFinite(parsed) && parsed > nowMs) return parsed + jitter;
+  }
+  if (tripped) return nextUtcMidnightMs(nowMs) + jitter;
+  return null;
+}
 
 export function createSyncClient(options: SyncClientOptions): SyncClient {
   const core = createClient(options.driver, options.schema);
@@ -93,6 +126,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   const Socket = options.WebSocket ?? globalThis.WebSocket;
   const maxBackoff = options.maxBackoff ?? MAX_BACKOFF_MS;
   const firstBackoff = Math.min(FIRST_BACKOFF_MS, maxBackoff);
+  const now = options.now ?? Date.now;
+  const jitter = options.cooldownJitterMs ?? (() => Math.floor(Math.random() * 60_000));
   const listeners = new Set<(tables: ReadonlySet<string>) => void>();
   const statusListeners = new Set<(status: SyncStatus) => void>();
   let migrated = false;
@@ -106,6 +141,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let dirty: ReturnType<typeof setTimeout> | null = null;
   let retry: ReturnType<typeof setTimeout> | null = null;
   let retryBackoff = firstBackoff;
+  let notBefore: number | null = null;
+  let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   let live: Live | null = null;
   let snapshotRows = 0;
   // Tables changed by committed pages of a run that then failed; the next run that succeeds reports them.
@@ -114,8 +151,65 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   const ready = () => {
     if (!migrated) throw new Error("call migrate() before using the sync client");
   };
+
+  function clearCooldownTimer() {
+    if (cooldownTimer) clearTimeout(cooldownTimer);
+    cooldownTimer = null;
+  }
+
+  function activeCooldown(): number | null {
+    if (notBefore === null) return null;
+    if (notBefore <= now()) {
+      notBefore = null;
+      clearCooldownTimer();
+      core.setNotBefore(null);
+      return null;
+    }
+    return notBefore;
+  }
+
+  function scheduleCooldownWake(until: number) {
+    clearCooldownTimer();
+    if (!live) return;
+    const delay = Math.max(0, until - now());
+    cooldownTimer = setTimeout(() => {
+      cooldownTimer = null;
+      const remaining = activeCooldown();
+      if (remaining !== null) {
+        scheduleCooldownWake(remaining);
+        return;
+      }
+      const state = live;
+      if (!state || unauthorized) return;
+      retryBackoff = firstBackoff;
+      state.backoff = firstBackoff;
+      if (!state.socket && !state.reconnect) connect(state);
+      background();
+    }, Math.min(delay, MAX_TIMEOUT_MS));
+  }
+
+  function enterCooldown(until: number) {
+    notBefore = until;
+    core.setNotBefore(until);
+    clearRetry();
+    if (dirty) {
+      clearTimeout(dirty);
+      dirty = null;
+    }
+    if (live) {
+      if (live.reconnect) {
+        clearTimeout(live.reconnect);
+        live.reconnect = null;
+      }
+      const socket = live.socket;
+      live.socket = null;
+      socket?.close();
+      scheduleCooldownWake(until);
+    }
+  }
+
   const background = () => {
-    if (!unauthorized) void serialized().catch(() => {});
+    if (!unauthorized && activeCooldown() === null) void serialized().catch(() => {});
   };
 
   async function post(writes: Write[]): Promise<SyncResponse> {
@@ -129,6 +223,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       body: JSON.stringify(core.request(writes)),
     });
     if (reply.status === 401) throw new Unauthorized(`sync failed with 401: ${await reply.text()}`);
+    const cooldownUntil = parseCooldownUntil(reply, now(), jitter());
+    if (cooldownUntil !== null) throw new QuotaCooldownError(cooldownUntil, now());
     if (!reply.ok) throw new Error(`sync failed with ${reply.status}: ${await reply.text()}`);
     return (await reply.json()) as SyncResponse;
   }
@@ -136,6 +232,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   async function once(): Promise<SyncResponse> {
     const began = epoch;
     try {
+      const paused = activeCooldown();
+      if (paused !== null) throw new QuotaCooldownError(paused, now());
       let batch = core.collect();
       if (batch.writes.length && options.beforePush) await options.beforePush();
       let response: SyncResponse;
@@ -156,6 +254,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
       if (error instanceof Unauthorized && began === epoch) unauthorized = true;
+      if (error instanceof QuotaCooldownError) enterCooldown(error.notBefore);
       throw error;
     }
   }
@@ -185,7 +284,13 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       }
       return response;
     } catch (error) {
-      if (live && !retry && !unauthorized) {
+      if (
+        live &&
+        !retry &&
+        !unauthorized &&
+        !(error instanceof QuotaCooldownError) &&
+        activeCooldown() === null
+      ) {
         retry = setTimeout(() => {
           retry = null;
           background();
@@ -205,6 +310,14 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function sync(): Promise<SyncResponse> {
+    ready();
+    const paused = activeCooldown();
+    if (paused !== null) {
+      const error = new QuotaCooldownError(paused, now());
+      lastError = error.message;
+      announce();
+      return Promise.reject(error);
+    }
     unauthorized = false;
     epoch++;
     return serialized();
@@ -226,6 +339,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function connect(state: Live) {
+    if (activeCooldown() !== null) return;
     const url = `${options.endpoint.replace(/^http/, "ws")}/live`;
     const socket = new Socket(
       url,
@@ -256,9 +370,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   function drop(state: Live) {
     state.socket?.close();
     state.socket = null;
-    if (live !== state) return;
+    if (live !== state || activeCooldown() !== null) return;
     state.reconnect = setTimeout(() => {
       state.reconnect = null;
+      if (activeCooldown() !== null) return;
       connect(state);
       pull();
     }, state.backoff);
@@ -266,6 +381,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function wake() {
+    if (activeCooldown() !== null) return;
     retryBackoff = firstBackoff;
     clearRetry();
     const state = live;
@@ -274,6 +390,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       if (state.reconnect) {
         clearTimeout(state.reconnect);
         state.reconnect = null;
+        connect(state);
+      } else if (!state.socket) {
         connect(state);
       }
     }
@@ -287,10 +405,11 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   // HTTP often answers while the socket still fails (iOS after an outage), so a reconnect attempt and a tick without
   // an open socket pull, unless a retry is already due within maxBackoff.
   function pull() {
-    if (!retry) background();
+    if (!retry && activeCooldown() === null) background();
   }
 
   function tick(state: Live) {
+    if (activeCooldown() !== null) return;
     if (state.socket?.readyState !== Socket.OPEN) return pull();
     // No message since the last ping: the connection is dead even if the socket never reported a close.
     if (!state.heard) return drop(state);
@@ -302,14 +421,26 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     migrate() {
       core.migrate();
       migrated = true;
+      const stored = core.notBefore();
+      if (stored !== null && stored > now()) {
+        notBefore = stored;
+      } else {
+        notBefore = null;
+        if (stored !== null) core.setNotBefore(null);
+      }
     },
     sync,
     start() {
       ready();
       unauthorized = false;
       epoch++;
+      const paused = activeCooldown();
       // Already running: a start after a 401, as with a new token, resumes the loop it latched.
-      if (live) return background();
+      if (live) {
+        if (paused !== null) scheduleCooldownWake(paused);
+        else background();
+        return;
+      }
       const state: Live = {
         socket: null,
         heard: true,
@@ -320,17 +451,19 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       live = state;
       state.timers.push(
         setInterval(() => tick(state), maxBackoff),
-        setInterval(background, options.interval ?? 60_000),
+        setInterval(background, options.interval ?? DEFAULT_POLL_INTERVAL_MS),
       );
       globalThis.addEventListener?.("online", wake);
       globalThis.document?.addEventListener("visibilitychange", visible);
-      connect(state);
+      if (paused !== null) scheduleCooldownWake(paused);
+      else connect(state);
     },
     stop() {
       const state = live;
       if (!state) return;
       live = null;
       clearRetry();
+      clearCooldownTimer();
       for (const timer of state.timers) clearInterval(timer);
       if (state.reconnect) clearTimeout(state.reconnect);
       globalThis.removeEventListener?.("online", wake);
@@ -339,6 +472,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     },
     markDirty() {
       ready();
+      if (activeCooldown() !== null) return;
       clearRetry();
       if (dirty) return;
       dirty = setTimeout(() => {
@@ -365,6 +499,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       rejected = [];
       lastError = null;
       unauthorized = false;
+      notBefore = null;
+      clearCooldownTimer();
       snapshotRows = 0;
       touched.clear();
       const tables = core.reset();
@@ -387,6 +523,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       lastError,
       snapshot: core.snapshot() ? { rows: snapshotRows } : null,
       unauthorized,
+      pausedUntil: activeCooldown(),
       rejected,
     };
   }

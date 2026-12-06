@@ -1,0 +1,329 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
+import type { DurableObjectStorage, SqlStorageCursor, SqlStorageValue } from "@cloudflare/workers-types";
+import {
+  createSpace,
+  defineSchema,
+  isQuotaExceededError,
+  QuotaExceededError,
+} from "../core/src/index.ts";
+import { durableDriver, type DurableStorage } from "./src/driver.ts";
+import {
+  createQuotaGate,
+  meteredStorage,
+  QUOTA_SIGNATURE_HEADER,
+  QUOTA_TRIP_PATH,
+  QUOTA_TRIPPED_HEADER,
+  quotaTrippedResponse,
+  signQuotaWebhook,
+  timingSafeEqual,
+} from "./src/quota.ts";
+
+/**
+ * In-memory Durable Object SQLite shim backed by `bun:sqlite` that reports exact row counts via cursor `rowsRead` /
+ * `rowsWritten` (matching workerd's lazy cursor consumption semantics for `toArray`, `one`, `raw().toArray()`, `next`,
+ * and `for..of`) and rolls back `transactionSync` on throw.
+ */
+function fakeDurableStorage(sqlite: Database): DurableStorage {
+  let txDepth = 0;
+
+  function makeCursor<T extends Record<string, SqlStorageValue>>(
+    query: string,
+    bindings: unknown[],
+  ): SqlStorageCursor<T> {
+    const stmt = sqlite.query(query);
+    const upper = query.trimStart().toUpperCase();
+    const isRead =
+      upper.startsWith("SELECT") ||
+      upper.startsWith("PRAGMA") ||
+      upper.startsWith("WITH") ||
+      upper.startsWith("EXPLAIN");
+    let rowsRead = 0;
+    let rowsWritten = 0;
+    let rows: T[] = [];
+    if (isRead) {
+      rows = stmt.all(...(bindings as never[])) as T[];
+    } else {
+      const info = stmt.run(...(bindings as never[]));
+      rowsWritten = Math.max(1, Number(info.changes ?? 0));
+      rowsRead = upper.startsWith("DELETE") || upper.startsWith("UPDATE") ? Math.max(1, rowsWritten) : 0;
+    }
+
+    let idx = 0;
+    const consumeRow = (): IteratorResult<T> => {
+      if (idx >= rows.length) {
+        if (isRead && rows.length === 0 && rowsRead === 0) rowsRead = 1;
+        return { done: true, value: undefined };
+      }
+      rowsRead++;
+      return { done: false, value: rows[idx++]! };
+    };
+
+    const columnNames = rows[0] ? Object.keys(rows[0]) : [];
+    const cursor = {
+      get columnNames() {
+        return columnNames;
+      },
+      get rowsRead() {
+        return rowsRead;
+      },
+      get rowsWritten() {
+        return rowsWritten;
+      },
+      toArray() {
+        const out: T[] = [];
+        for (;;) {
+          const step = consumeRow();
+          if (step.done) break;
+          out.push(step.value);
+        }
+        return out;
+      },
+      one() {
+        const step = consumeRow();
+        if (step.done) throw new Error("expected one row");
+        return step.value;
+      },
+      next() {
+        return consumeRow();
+      },
+      raw() {
+        const rawIter: IterableIterator<SqlStorageValue[]> & { toArray(): SqlStorageValue[][] } = {
+          next() {
+            const step = consumeRow();
+            if (step.done) return { done: true, value: undefined };
+            return { done: false, value: Object.values(step.value) };
+          },
+          toArray() {
+            const out: SqlStorageValue[][] = [];
+            for (;;) {
+              const step = rawIter.next();
+              if (step.done) break;
+              out.push(step.value);
+            }
+            return out;
+          },
+          [Symbol.iterator]() {
+            return rawIter;
+          },
+        };
+        return rawIter;
+      },
+      [Symbol.iterator]() {
+        return cursor;
+      },
+    };
+    return cursor as unknown as SqlStorageCursor<T>;
+  }
+
+  return {
+    sql: {
+      get databaseSize() {
+        return 4096;
+      },
+      exec: <T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) =>
+        makeCursor<T>(query, bindings),
+    } as unknown as DurableObjectStorage["sql"],
+    transactionSync<T>(fn: () => T): T {
+      const outer = txDepth === 0;
+      if (outer) sqlite.exec("BEGIN");
+      txDepth++;
+      try {
+        const result = fn();
+        if (outer) sqlite.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (outer) sqlite.exec("ROLLBACK");
+        throw error;
+      } finally {
+        txDepth--;
+      }
+    },
+  };
+}
+
+const schema = defineSchema({
+  tables: {
+    notes: sqliteTable("notes", {
+      id: text("id").primaryKey(),
+      title: text("title").notNull(),
+    }),
+  },
+});
+
+describe("meteredStorage and quota breaker", () => {
+  test("tripping inside a transaction rolls back business writes, persists trip outside tx, signs one webhook, and stays tripped after eviction", async () => {
+    const sqlite = new Database(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 6, 15, 0, 0) };
+    const webhooks: { url: string; body: string; signature: string }[] = [];
+    const pending: Promise<unknown>[] = [];
+
+    const open = (readLimit = 15, writeLimit = 500) => {
+      const metered = meteredStorage(fakeDurableStorage(sqlite), {
+        project: "test-app",
+        limits: { rowsRead: readLimit, rowsWritten: writeLimit },
+        checkpointReads: 5,
+        checkpointWrites: 5,
+        webhook: { url: "https://t3.test/hook", secret: "top-secret" },
+        tripSecret: "trip-secret",
+        now: () => clock.now,
+        waitUntil: (p) => void pending.push(p),
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          webhooks.push({
+            url: String(input),
+            body: String(init?.body ?? ""),
+            signature: new Headers(init?.headers).get(QUOTA_SIGNATURE_HEADER) ?? "",
+          });
+          return new Response("ok", { status: 200 });
+        }) as typeof fetch,
+      });
+      const space = createSpace(durableDriver(metered.storage), schema, { now: () => clock.now });
+      return { ...metered, space };
+    };
+
+    // Migrate and seed 20 rows under a generous budget.
+    const seed = open(500, 500);
+    seed.space.migrate();
+    seed.space.write(
+      Array.from({ length: 20 }, (_, i) => ({
+        table: "notes",
+        id: `n${i}`,
+        op: "put" as const,
+        values: { title: `row ${i}` },
+      })),
+      undefined,
+    );
+    seed.quota.flush();
+
+    // Reopen (simulating eviction) with a tight 10-row read budget so a write + snapshot trips mid-tx.
+    const tight = open(10, 500);
+    let caught: unknown;
+    try {
+      tight.space.sync(
+        {
+          protocol: 2,
+          client: "c1",
+          cursor: 0,
+          writes: [{ seq: 1, table: "notes", id: "uncommitted", op: "put", values: { title: "x" } }],
+        },
+        undefined,
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(isQuotaExceededError(caught)).toBe(true);
+    expect((caught as QuotaExceededError).day).toBe("2026-12-06");
+
+    // Business write rolled back atomically.
+    expect(sqlite.query("SELECT id FROM notes WHERE id = 'uncommitted'").all()).toEqual([]);
+
+    // Webhook fired once with valid HMAC-SHA256 signature and per-day replay id.
+    await Promise.all(pending);
+    expect(webhooks).toHaveLength(1);
+    const expectedSig = await signQuotaWebhook(webhooks[0]!.body, "top-secret");
+    expect(timingSafeEqual(webhooks[0]!.signature, expectedSig)).toBe(true);
+    expect(JSON.parse(webhooks[0]!.body)).toMatchObject({
+      id: "test-app:2026-12-06",
+      project: "test-app",
+      day: "2026-12-06",
+      dimension: "rows_read",
+    });
+
+    // Fresh DO instance after eviction loads tripped state from _meta['quota'] and rejects immediately.
+    const reloaded = open(500, 500);
+    expect(reloaded.quota.isTripped()).toBe(true);
+    expect(() => reloaded.quota.assertAdmitted()).toThrow(QuotaExceededError);
+    reloaded.quota.markSkippedBackup();
+
+    // After UTC midnight rollover, quota resets cleanly while preserving skippedBackupDay until consumed.
+    clock.now = Date.UTC(2026, 11, 7, 0, 1, 0);
+    expect(reloaded.quota.isTripped()).toBe(false);
+    expect(reloaded.quota.consumeSkippedBackup()).toBe("2026-12-06");
+    expect(reloaded.quota.consumeSkippedBackup()).toBeNull();
+  });
+
+  test("raw().toArray() and early iterator exit meter consumed rows accurately", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    for (let i = 0; i < 6; i++) sqlite.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
+
+    const metered = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "iter-test",
+      limits: { rowsRead: 100, rowsWritten: 100 },
+    });
+
+    const rawIter = metered.storage.sql
+      .exec("SELECT id FROM items")
+      .raw() as unknown as IterableIterator<SqlStorageValue[]> & { toArray(): SqlStorageValue[][] };
+    const rawRows = rawIter.toArray();
+    expect(rawRows).toHaveLength(6);
+    expect(metered.quota.snapshot().rowsRead).toBe(6);
+
+    // Early break after 2 rows meters only the 2 consumed rows.
+    let seen = 0;
+    for (const _row of metered.storage.sql.exec("SELECT id FROM items")) {
+      seen++;
+      if (seen === 2) break;
+    }
+    expect(metered.quota.snapshot().rowsRead).toBe(8);
+  });
+
+  test("/internal/quota-trip validates bearer secret, rejects stale/future days, and latches today idempotently", async () => {
+    const sqlite = new Database(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 6, 18, 0, 0) };
+    const { quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "trip-test",
+      tripSecret: "secret-123",
+      now: () => clock.now,
+    });
+
+    const req = (body: unknown, token?: string) =>
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+
+    expect((await quota.handleQuotaTrip(req({ day: "2026-12-06" }))).status).toBe(401);
+    expect((await quota.handleQuotaTrip(req({ day: "2026-12-06" }, "wrong"))).status).toBe(401);
+    expect((await quota.handleQuotaTrip(req({ day: "2026-12-05" }, "secret-123"))).status).toBe(409);
+    expect((await quota.handleQuotaTrip(req({ day: "2026-12-07" }, "secret-123"))).status).toBe(409);
+
+    const first = await quota.handleQuotaTrip(
+      req({ day: "2026-12-06", dimension: "requests" }, "secret-123"),
+    );
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, day: "2026-12-06", alreadyTripped: false });
+    expect(quota.isTripped()).toBe(true);
+
+    const second = await quota.handleQuotaTrip(req({ day: "2026-12-06" }, "secret-123"));
+    expect(second.status).toBe(200);
+    expect(await second.json()).toMatchObject({ ok: true, alreadyTripped: true });
+  });
+
+  test("createQuotaGate caches tripped day per isolate, bypasses internal control routes, and resets at UTC midnight", () => {
+    const clock = { now: Date.UTC(2026, 11, 6, 23, 50, 0) };
+    const gate = createQuotaGate({ project: "gate-test", now: () => clock.now });
+
+    expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
+    gate.observe(quotaTrippedResponse({ day: "2026-12-06", project: "gate-test" }, clock.now));
+
+    const blocked = gate.check(new Request("https://app.test/api/sync"));
+    expect(blocked?.status).toBe(503);
+    expect(blocked?.headers.get(QUOTA_TRIPPED_HEADER)).toBe("2026-12-06");
+    expect(blocked?.headers.get("Cache-Control")).toBe("no-store");
+    expect(Number(blocked?.headers.get("Retry-After"))).toBe(600);
+
+    // Control and health routes stay reachable while tripped.
+    expect(gate.check(new Request(`https://app.test${QUOTA_TRIP_PATH}`))).toBeNull();
+    expect(gate.check(new Request("https://app.test/internal/health"))).toBeNull();
+
+    // Midnight rollover expires the gate automatically.
+    clock.now = Date.UTC(2026, 11, 7, 0, 0, 1);
+    expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
+  });
+});

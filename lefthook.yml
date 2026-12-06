@@ -19,10 +19,20 @@ pre-commit:
           - name: test
             glob: "*.{js,mjs,mts,ts,tsx,svelte,json}"
             run: unset $(git rev-parse --local-env-vars); bun run test
+          - name: db-check
+            glob: "{packages/core/src/**,scripts/db-check.ts}"
+            run: bun run db:check
           # The package tests run on the Mac with no simulator. The first run after a clean .build compiles the package.
           - name: swift
             glob: "{Package.swift,Sources/**,Tests/**}"
-            run: unset $(git rev-parse --local-env-vars); swift test
+            run: |
+              unset $(git rev-parse --local-env-vars)
+              clt=/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib
+              if [ "$(xcode-select -p 2>/dev/null)" = "/Library/Developer/CommandLineTools" ] && [ -f "$clt" ]; then
+                swift test -Xswiftc -load-plugin-library -Xswiftc "$clt"
+              else
+                swift test
+              fi
           - name: spec
             glob: "spec/*"
             run: bun scripts/spec.ts

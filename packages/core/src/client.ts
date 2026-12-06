@@ -34,6 +34,9 @@ export type Client = {
   refresh(): Refresh | null;
   pending(): number;
   clientId(): string;
+  /** Epoch milliseconds until which sync is paused after a server quota `Retry-After`, else null. */
+  notBefore(): number | null;
+  setNotBefore(ms: number | null): void;
   /**
    * Empties every app table and the outbox and starts over under a new client id at cursor 0, as a fresh database
    * would: for an app that signs another user in on the same device. Captures nothing. Answers the tables it emptied.
@@ -308,5 +311,15 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
     refresh,
     pending: () => Number(driver.exec("SELECT count(*) AS n FROM _outbox")[0]!.n),
     clientId: () => String(meta("client")),
+    notBefore: () => {
+      const stored = meta("not_before");
+      if (stored === undefined || stored === null || stored === "") return null;
+      const value = Number(stored);
+      return Number.isFinite(value) ? value : null;
+    },
+    setNotBefore: (ms: number | null) => {
+      if (ms === null) dropMeta("not_before");
+      else setMeta("not_before", Math.trunc(ms));
+    },
   };
 }

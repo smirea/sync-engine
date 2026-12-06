@@ -205,9 +205,16 @@ function scenario(seed: number): Scenario {
   const local: Client = { $: "Client", local: mid.rows, cursor: mid.head };
   const after = model.applyPull(local, model.pull(current, mid.head));
 
-  const horizon = states[COMPACT_AT - 1]!.head;
+  // Tombstone-only compaction: only deleted rows at or before COMPACT_AT advance the horizon.
+  const cutoffHead = states[COMPACT_AT - 1]!.head;
+  let horizon = 0;
+  for (const [k, stamp] of kEntries(current.changes)) {
+    if (stamp <= cutoffHead && model["KMap.lookup"](current.rows, k).$ === "None" && stamp > horizon) {
+      horizon = stamp;
+    }
+  }
   const compacted = model.compact(current, horizon);
-  const compactionPulls = [horizon - 1, horizon, current.head].filter((cursor) => cursor >= 0);
+  const compactionPulls = [...new Set([horizon - 1, horizon, current.head].filter((cursor) => cursor >= 0))];
 
   const batchClient = CLIENTS;
   let batchLocal = current.rows;

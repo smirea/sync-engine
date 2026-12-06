@@ -12,6 +12,9 @@
     "./bun-sqlite": "./packages/bun-sqlite/src/index.ts",
     "./bun-server": "./packages/bun-server/src/index.ts",
     "./cloudflare": "./packages/cloudflare/src/index.ts",
+    "./cloudflare/quota": "./packages/cloudflare/src/quota.ts",
+    "./cloudflare/driver": "./packages/cloudflare/src/driver.ts",
+    "./oxlint-plugin": "./packages/oxlint-plugin/src/index.js",
     "./schema": "./packages/schema/src/index.ts",
     "./client-web": "./packages/client-web/src/index.ts",
     "./client-web/worker": "./packages/client-web/src/worker.ts"
@@ -20,6 +23,7 @@
     "postinstall": "[ ! -d .git ] || lefthook install",
     "lint": "oxlint --fix",
     "lint:ci": "oxlint",
+    "db:check": "bun scripts/db-check.ts",
     "typecheck": "bun check",
     "test": "bun test --pass-with-no-tests --path-ignore-patterns 'packages/client-web/**'",
     "test:web": "bun test --timeout 30000 packages/client-web",

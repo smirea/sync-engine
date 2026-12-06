@@ -143,7 +143,7 @@ const fromCollected = (w: Write): WriteVector =>
         ),
       };
 
-/** A space whose clock is the number of writes applied so far, so `_log.at` of write i is i. */
+/** A space whose clock is the number of writes applied so far, so `_changes.deleted_at` of write i is i. */
 function freshSpace(pageSize?: number) {
   const driver = bunSqlite(":memory:");
   const time = { now: 0 };
@@ -257,16 +257,13 @@ for (const scenario of vectors.scenarios) {
       });
     });
 
-    test("compaction drops the tombstones and log below the horizon and a cursor below it snapshots", () => {
+    test("compaction drops expired tombstones below the horizon and a cursor below it snapshots", () => {
       const { at, horizon, state, pulls } = scenario.compaction;
       const { driver, space, time, applyUpTo } = freshSpace();
       applyUpTo(scenario.writes, scenario.writes.length);
       time.now = RETENTION + at + 0.5;
       expect(space.compact()).toBe(horizon);
       expect(observed(driver, space)).toEqual(expected(state));
-      expect(driver.exec("SELECT min(seq) AS low, count(*) AS n FROM _log")).toEqual([
-        { low: horizon + 1, n: state.head - horizon },
-      ]);
       for (const pull of pulls) {
         const response = space.sync({
           protocol: 2,

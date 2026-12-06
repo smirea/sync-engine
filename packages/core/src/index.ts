@@ -1,8 +1,22 @@
 export type * from "./types.ts";
-export { clientStatements, defineSchema } from "./schema.ts";
+export {
+  isQuotaExceededError,
+  QuotaCooldownError,
+  QuotaExceededError,
+  type QuotaDimension,
+  type QuotaExceededInfo,
+} from "./errors.ts";
+export {
+  clientStatements,
+  defineSchema,
+  ENGINE_SERVER_MIGRATION_REV,
+  isMissingMetaTableError,
+  serverSchemaFingerprint,
+} from "./schema.ts";
 export {
   createSpace,
   SERVER_CLIENT,
+  type ServerMigration,
   type ServerWrite,
   type ServerWriter,
   type Space,

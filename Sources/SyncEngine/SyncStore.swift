@@ -98,6 +98,20 @@ struct SyncStore: Sendable {
         try Int.fetchOne(db, sql: "SELECT value FROM _meta WHERE key = 'cursor'") ?? 0
     }
 
+    func notBefore(_ db: Database) throws -> Date? {
+        guard let raw = try meta("not_before", db), let ms = Double(raw), ms.isFinite else { return nil }
+        return Date(timeIntervalSince1970: ms / 1000.0)
+    }
+
+    func setNotBefore(_ date: Date?, _ db: Database) throws {
+        if let date {
+            let ms = Int64((date.timeIntervalSince1970 * 1000.0).rounded(.towardZero))
+            try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('not_before', ?)", arguments: [ms])
+        } else {
+            try db.execute(sql: "DELETE FROM _meta WHERE key = 'not_before'")
+        }
+    }
+
     /// A paged snapshot in progress, else nil: `after` and `snapshot_head` in `_meta` are written and cleared together.
     func snapshot(_ db: Database) throws -> SnapshotProgress? {
         guard let after = try meta("after", db) else { return nil }

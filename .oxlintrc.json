@@ -1,6 +1,11 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["typescript", "unicorn", "oxc"],
+  "jsPlugins": ["./packages/oxlint-plugin/src/index.js"],
+  "rules": {
+    "sync-engine/no-raw-do-sql": "error",
+    "sync-engine/no-unmetered-driver": "error"
+  },
   "categories": {
     "correctness": "error"
   },

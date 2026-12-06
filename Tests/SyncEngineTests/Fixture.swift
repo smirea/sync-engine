@@ -106,7 +106,7 @@ final class StubServer: URLProtocol {
     }
 
     enum Reply: Sendable {
-        case http(Int, Data)
+        case http(Int, Data, [String: String] = [:])
         case failure(URLError.Code)
     }
 
@@ -118,8 +118,8 @@ final class StubServer: URLProtocol {
 
     static var received: [Received] { state.withLock { $0.received } }
 
-    static func json(_ status: Int, _ value: some Encodable) -> Reply {
-        .http(status, try! JSONEncoder().encode(value))
+    static func json(_ status: Int, _ value: some Encodable, headers: [String: String] = [:]) -> Reply {
+        .http(status, try! JSONEncoder().encode(value), headers)
     }
 
     static func session() -> URLSession {
@@ -142,8 +142,10 @@ final class StubServer: URLProtocol {
             return state.replies.count > 1 ? state.replies.removeFirst() : state.replies[0]
         }
         switch reply {
-        case let .http(status, data):
-            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        case let .http(status, data, extraHeaders):
+            var headers = ["Content-Type": "application/json"]
+            for (k, v) in extraHeaders { headers[k] = v }
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

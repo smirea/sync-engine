@@ -72,7 +72,7 @@ const timed = (label: string, run: () => SyncResponse) => {
 };
 
 function report() {
-  console.log(`_changes ${count("_changes")} rows, _log ${count("_log")} rows`);
+  console.log(`_changes ${count("_changes")} rows`);
   timed("cursor 0, protocol 1", () =>
     space.sync({ protocol: 1, client: "bench", cursor: 0, writes: [] }),
   );

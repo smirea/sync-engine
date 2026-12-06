@@ -34,9 +34,17 @@ export function serve({
   space: spaceOptions,
   ...storage
 }: ServeOptions) {
-  const space = createSpace(storage.driver ?? bunSqlite(storage.file!), schema, spaceOptions);
+  let publishHead: ((head: number) => void) | null = null;
+  const userOnHead = spaceOptions?.onHead;
+  const space = createSpace(storage.driver ?? bunSqlite(storage.file!), schema, {
+    ...spaceOptions,
+    onHead: (head) => {
+      publishHead?.(head);
+      userOnHead?.(head);
+    },
+  });
   space.migrate();
-  return Bun.serve({
+  const server = Bun.serve({
     port,
     hostname,
     async fetch(request, server) {
@@ -62,10 +70,7 @@ export function serve({
         if (server.upgrade(request, { headers, data: undefined })) return undefined;
         return new Response("expected a WebSocket upgrade", { status: 400 });
       }
-      const before = space.head();
       const response = await handleSync(space, normalized);
-      const head = space.head();
-      if (head > before) server.publish("live", JSON.stringify({ head }));
       for (const [header, value] of Object.entries(CORS)) response.headers.set(header, value);
       return response;
     },
@@ -76,4 +81,6 @@ export function serve({
       },
     },
   });
+  publishHead = (head) => server.publish("live", JSON.stringify({ head }));
+  return server;
 }

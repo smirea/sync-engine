@@ -19,6 +19,8 @@ public final class SyncClient {
     /// Rows this run has applied of a paged snapshot in progress, else nil. A snapshot interrupted by a restart
     /// reads 0 until its next page lands.
     public private(set) var snapshotRows: Int?
+    /// When set and in the future, sync and live reconnects are paused until this instant after a quota `Retry-After`.
+    public private(set) var pausedUntil: Date?
 
     @ObservationIgnored private let database: DatabasePool
     @ObservationIgnored private let store: SyncStore
@@ -27,6 +29,8 @@ public final class SyncClient {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let headers: [String: String]
     @ObservationIgnored private let beforePush: (@Sendable () async throws -> Void)?
+    @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private let cooldownJitter: @Sendable () -> TimeInterval
     @ObservationIgnored private let log = Logger(subsystem: "sync-engine", category: "client")
     @ObservationIgnored private var clientID = ""
     @ObservationIgnored private var outbox: AnyDatabaseCancellable?
@@ -39,6 +43,7 @@ public final class SyncClient {
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var chain: Task<Void, Never>?
     @ObservationIgnored private var scheduled: Task<Void, Never>?
+    @ObservationIgnored private var cooldownTask: Task<Void, Never>?
     @ObservationIgnored private var due: ContinuousClock.Instant?
     @ObservationIgnored private var live: Task<Void, Never>?
     @ObservationIgnored private var periodic: Task<Void, Never>?
@@ -56,7 +61,9 @@ public final class SyncClient {
         token: @escaping @Sendable () -> String?,
         session: URLSession = .shared,
         headers: [String: String] = [:],
-        beforePush: (@Sendable () async throws -> Void)? = nil
+        beforePush: (@Sendable () async throws -> Void)? = nil,
+        now: @escaping @Sendable () -> Date = Date.init,
+        cooldownJitter: @escaping @Sendable () -> TimeInterval = { Double.random(in: 0..<60) }
     ) {
         self.database = database
         store = SyncStore(schema: schema)
@@ -65,6 +72,8 @@ public final class SyncClient {
         self.session = session
         self.headers = headers
         self.beforePush = beforePush
+        self.now = now
+        self.cooldownJitter = cooldownJitter
     }
 
     isolated deinit {
@@ -78,13 +87,23 @@ public final class SyncClient {
 
     public func migrate() throws {
         let store = store
-        let (client, cursor, paging) = try database.write { db in
+        let currentNow = now()
+        let (client, cursor, paging, notBefore) = try database.write { db in
             try store.migrate(db)
-            return (try store.meta("client", db) ?? "", try store.cursor(db), try store.snapshot(db) != nil)
+            let stored = try store.notBefore(db)
+            let active: Date?
+            if let stored, stored > currentNow {
+                active = stored
+            } else {
+                if stored != nil { try store.setNotBefore(nil, db) }
+                active = nil
+            }
+            return (try store.meta("client", db) ?? "", try store.cursor(db), try store.snapshot(db) != nil, active)
         }
         clientID = client
         head = cursor
         snapshotRows = paging ? 0 : nil
+        pausedUntil = notBefore
         guard outbox == nil else { return }
         outbox = ValueObservation
             .tracking { db in
@@ -117,9 +136,14 @@ public final class SyncClient {
         precondition(outbox != nil, "call migrate() before start()")
         guard !running else { return }
         running = true
-        reconcileLoops()
         startTriggers()
-        schedule(after: .zero)
+        if let paused = activeCooldown() {
+            scheduleCooldownWake(until: paused)
+            reconcileLoops()
+        } else {
+            reconcileLoops()
+            schedule(after: .zero)
+        }
     }
 
     /// Waits for a sync in flight, then empties every app table and the outbox and starts over under a new client id at
@@ -137,6 +161,9 @@ public final class SyncClient {
         liveHead = 0
         rejected = []
         snapshotRows = nil
+        pausedUntil = nil
+        cooldownTask?.cancel()
+        cooldownTask = nil
         status = .idle
     }
 
@@ -146,10 +173,55 @@ public final class SyncClient {
         scheduled?.cancel()
         scheduled = nil
         due = nil
+        cooldownTask?.cancel()
+        cooldownTask = nil
         for trigger in triggers { trigger.cancel() }
         triggers = []
         monitor?.cancel()
         monitor = nil
+    }
+
+    private func activeCooldown() -> Date? {
+        guard let until = pausedUntil else { return nil }
+        if until <= now() {
+            pausedUntil = nil
+            cooldownTask?.cancel()
+            cooldownTask = nil
+            let store = store
+            let db = database
+            Task { try? await db.write { try store.setNotBefore(nil, $0) } }
+            return nil
+        }
+        return until
+    }
+
+    private func scheduleCooldownWake(until: Date) {
+        cooldownTask?.cancel()
+        guard running else { return }
+        let delay = max(0, until.timeIntervalSince(now()))
+        cooldownTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            cooldownTask = nil
+            if let remaining = activeCooldown() {
+                scheduleCooldownWake(until: remaining)
+                return
+            }
+            failures = 0
+            reconcileLoops()
+            schedule(after: .zero)
+        }
+    }
+
+    private func enterCooldown(until: Date) async {
+        pausedUntil = until
+        scheduled?.cancel()
+        scheduled = nil
+        due = nil
+        let store = store
+        try? await database.write { try store.setNotBefore(until, $0) }
+        reconcileLoops()
+        scheduleCooldownWake(until: until)
     }
 
     private func enqueue() async {
@@ -163,6 +235,12 @@ public final class SyncClient {
     }
 
     private func performSync() async {
+        if let paused = activeCooldown() {
+            status = .failed("Paused until \(paused.ISO8601Format()) (quota)")
+            return
+        }
+        let clearStore = store
+        try? await database.write { try clearStore.setNotBefore(nil, $0) }
         guard let token = token() else {
             unauthorized()
             return
@@ -200,6 +278,9 @@ public final class SyncClient {
             retryLater()
         } catch Refusal.unauthorized {
             unauthorized()
+        } catch let Refusal.cooldown(until) {
+            await enterCooldown(until: until)
+            status = .failed("Paused until \(until.ISO8601Format()) (quota)")
         } catch let Refusal.status(code) {
             fail("HTTP \(code)")
         } catch let error as SyncSchemaError {
@@ -213,7 +294,44 @@ public final class SyncClient {
 
     private enum Refusal: Error {
         case unauthorized
+        case cooldown(Date)
         case status(Int)
+    }
+
+    private static func parseCooldownUntil(_ response: HTTPURLResponse?, now: Date, jitter: TimeInterval) -> Date? {
+        guard let response, response.statusCode == 503 || response.statusCode == 429 else { return nil }
+        let tripped = response.value(forHTTPHeaderField: "X-Quota-Tripped")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let retryAfter = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !tripped.isEmpty || !retryAfter.isEmpty else { return nil }
+        let safeJitter = max(0, jitter)
+        if !retryAfter.isEmpty, retryAfter.allSatisfy(\.isASCII), let seconds = UInt64(retryAfter) {
+            return now.addingTimeInterval(Double(seconds) + safeJitter)
+        }
+        if !retryAfter.isEmpty, let date = parseHTTPDate(retryAfter), date > now {
+            return date.addingTimeInterval(safeJitter)
+        }
+        if !tripped.isEmpty {
+            let daySeconds = 86_400.0
+            let nextMidnight = (floor(now.timeIntervalSince1970 / daySeconds) + 1.0) * daySeconds
+            return Date(timeIntervalSince1970: nextMidnight + safeJitter)
+        }
+        return nil
+    }
+
+    private static func parseHTTPDate(_ value: String) -> Date? {
+        let formats = [
+            "EEE',' dd MMM yyyy HH':'mm':'ss zzz",
+            "EEEE',' dd-MMM-yy HH':'mm':'ss zzz",
+            "EEE MMM d HH':'mm':'ss yyyy",
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: value) { return date }
+        }
+        return nil
     }
 
     private func post(_ body: SyncRequest, token: String) async throws -> SyncResponse {
@@ -224,9 +342,15 @@ public final class SyncClient {
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         request.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await session.data(for: request)
-        switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
+        let http = response as? HTTPURLResponse
+        switch http?.statusCode ?? 0 {
         case 200: return try JSONDecoder().decode(SyncResponse.self, from: data)
         case 401: throw Refusal.unauthorized
+        case 429, 503:
+            if let until = Self.parseCooldownUntil(http, now: now(), jitter: cooldownJitter()) {
+                throw Refusal.cooldown(until)
+            }
+            throw Refusal.status(http?.statusCode ?? 503)
         case let code: throw Refusal.status(code)
         }
     }
@@ -266,7 +390,7 @@ public final class SyncClient {
     }
 
     private func schedule(after delay: Duration) {
-        guard running, authorized else { return }
+        guard running, authorized, activeCooldown() == nil else { return }
         scheduled?.cancel()
         due = .now + delay
         scheduled = Task { [weak self] in
@@ -278,14 +402,14 @@ public final class SyncClient {
     }
 
     /// A refused token is tried again only by the public `sync()`, never by a retry, a local write or a trigger.
-    private var wantsLoops: Bool { running && foreground && authorized }
+    private var wantsLoops: Bool { running && foreground && authorized && activeCooldown() == nil }
 
     private func reconcileLoops() {
         if wantsLoops, live == nil {
             live = liveLoop()
             periodic = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(60))
+                    try? await Task.sleep(for: .seconds(300))
                     guard !Task.isCancelled, let self else { return }
                     await enqueue()
                 }
@@ -323,8 +447,14 @@ public final class SyncClient {
                 let connected = await Self.listen(to: socket, onOpen: onOpen, onHead: onHead)
                 do {
                     guard let self else { return }
-                    if (socket.response as? HTTPURLResponse)?.statusCode == 401 {
+                    let http = socket.response as? HTTPURLResponse
+                    if http?.statusCode == 401 {
                         unauthorized()
+                        return
+                    }
+                    if let until = Self.parseCooldownUntil(http, now: now(), jitter: cooldownJitter()) {
+                        self.socket = nil
+                        await enterCooldown(until: until)
                         return
                     }
                     self.socket = nil
@@ -420,6 +550,11 @@ public final class SyncClient {
 
     func enteredForeground() async {
         foreground = true
+        if let paused = activeCooldown() {
+            scheduleCooldownWake(until: paused)
+            reconcileLoops()
+            return
+        }
         failures = 0
         reconnect()
         await enqueue()
@@ -428,6 +563,11 @@ public final class SyncClient {
     private func pathChanged(satisfied: Bool) {
         defer { online = satisfied }
         guard satisfied, !online else { return }
+        if let paused = activeCooldown() {
+            scheduleCooldownWake(until: paused)
+            reconcileLoops()
+            return
+        }
         failures = 0
         reconnect()
         schedule(after: .zero)

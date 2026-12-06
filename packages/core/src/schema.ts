@@ -1,6 +1,7 @@
 import { getTableColumns, getTableName, is, SQL } from "drizzle-orm";
 import type { SQLiteTable } from "drizzle-orm/sqlite-core";
 import type { ZodType } from "zod";
+import { sha256Hex } from "./hash.ts";
 import type { Column, Schema, SqlDriver, StorageClass, Table, Value } from "./types.ts";
 
 const STORAGE: Record<string, StorageClass> = {
@@ -131,13 +132,43 @@ const columnDdl = (column: Column) =>
 const createTable = (table: Table) =>
   `CREATE TABLE IF NOT EXISTS ${table.name} (${table.columns.map(columnDdl).join(", ")})`;
 
-const SERVER_DDL = [
-  'CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("table", id))',
+const SERVER_BASE_DDL = [
+  'CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))',
   "CREATE INDEX IF NOT EXISTS _changes_seq ON _changes (seq)",
   "CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
-  'CREATE TABLE IF NOT EXISTS _log (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, client TEXT NOT NULL, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, "values" TEXT)',
   "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)",
 ];
+
+const CHANGES_DELETED_AT_INDEX =
+  "CREATE INDEX IF NOT EXISTS _changes_deleted_at ON _changes (deleted_at, seq) WHERE deleted = 1";
+
+const SERVER_DDL = [...SERVER_BASE_DDL, CHANGES_DELETED_AT_INDEX];
+
+/** Bump whenever server-side engine DDL or data migrations change. */
+export const ENGINE_SERVER_MIGRATION_REV = "2";
+
+export function serverSchemaFingerprint(schema: Schema, descriptor?: string): string {
+  const canonical = {
+    rev: ENGINE_SERVER_MIGRATION_REV,
+    tables: schema.tables.map((t) => ({
+      name: t.name,
+      columns: t.columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        notNull: c.notNull,
+        default: c.default ?? null,
+      })),
+    })),
+    serverDdl: schema.ddl.server,
+    descriptor: descriptor ?? "",
+  };
+  return sha256Hex(JSON.stringify(canonical));
+}
+
+export function isMissingMetaTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such table:\s*["'`[]?_meta["'`\]]?\b/i.test(message);
+}
 
 const CLIENT_DDL = [
   'CREATE TABLE IF NOT EXISTS _outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, col TEXT)',
@@ -199,6 +230,35 @@ export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "cli
     }
     if (missing.length) grown.push(table.name);
   }
-  for (const sql of schema.ddl[side]) driver.exec(sql);
+  if (side === "server") {
+    for (const sql of SERVER_BASE_DDL) driver.exec(sql);
+  } else {
+    for (const sql of schema.ddl.client) driver.exec(sql);
+  }
   return grown;
+}
+
+/**
+ * Upgrades server engine tables created before `deleted_at` existed, backfilling existing tombstones from `_log.at`
+ * by primary key `seq` (falling back to `now` if `_log` is absent or missing an entry) before creating the partial
+ * tombstone expiry index.
+ */
+export function migrateServerEngine(driver: SqlDriver, now: number): void {
+  const cols = new Set(driver.exec("PRAGMA table_info(_changes)").map((row) => String(row.name)));
+  if (!cols.has("deleted_at")) {
+    driver.exec("ALTER TABLE _changes ADD COLUMN deleted_at INTEGER");
+  }
+  const hasLog =
+    driver.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_log'").length > 0;
+  if (hasLog) {
+    driver.exec(
+      "UPDATE _changes SET deleted_at = COALESCE((SELECT at FROM _log WHERE _log.seq = _changes.seq), ?) WHERE deleted = 1 AND deleted_at IS NULL",
+      [now],
+    );
+  } else {
+    driver.exec("UPDATE _changes SET deleted_at = ? WHERE deleted = 1 AND deleted_at IS NULL", [
+      now,
+    ]);
+  }
+  driver.exec(CHANGES_DELETED_AT_INDEX);
 }

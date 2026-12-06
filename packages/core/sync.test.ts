@@ -6,6 +6,7 @@ import {
   createClient,
   createSpace,
   defineSchema,
+  QuotaExceededError,
   type Client,
   type PulledRow,
   type Row,
@@ -1427,6 +1428,236 @@ describe("space hooks", () => {
       expect(head).toBe(1);
       expect(ids(sync("bob", []).rows)).toEqual(["notes:a:0"]);
       expect(() => space.change((server) => server.put("notes", "b", { owner: "ann" }))).toThrow();
+    });
+  });
+
+  describe("tombstone compaction, unified migrations, and commit hooks", () => {
+    const DAY = 86_400_000;
+
+    test("live-only edits older than retention keep horizon at 0 and deleted-then-recreated rows never expire", () => {
+      const driver = bunSqlite(":memory:");
+      const clock = { now: 100 };
+      const space = createSpace(driver, schema, { now: () => clock.now, retention: 1000 });
+      space.migrate();
+
+      space.write(
+        [
+          { table: "notes", id: "live", op: "put", values: { owner: "ann", title: "v1" } },
+          { table: "notes", id: "reborn", op: "put", values: { owner: "ann", title: "v1" } },
+          { table: "notes", id: "reborn", op: "delete" },
+        ],
+        undefined,
+      );
+      clock.now = 500;
+      space.write(
+        [{ table: "notes", id: "reborn", op: "put", values: { owner: "ann", title: "back" } }],
+        undefined,
+      );
+
+      clock.now = 5000;
+      expect(space.compact()).toBe(0);
+      const delta = space.sync({ protocol: 2, client: "c1", cursor: 1, writes: [] }, undefined);
+      expect(delta.snapshot).toBe(false);
+      expect(delta.rows.map((r) => `${r.id}:${r.deleted}`)).toEqual(["reborn:0"]);
+    });
+
+    test("expired tombstones advance horizon safely even when clocks jump backwards", () => {
+      const driver = bunSqlite(":memory:");
+      const clock = { now: 1000 };
+      const space = createSpace(driver, schema, { now: () => clock.now, retention: 500 });
+      space.migrate();
+
+      space.write(
+        [{ table: "notes", id: "n1", op: "put", values: { owner: "ann", title: "a" } }],
+        undefined,
+      );
+      clock.now = 2000;
+      space.write([{ table: "notes", id: "n1", op: "delete" }], undefined); // seq 2, deleted_at 2000
+      clock.now = 100; // backward jump
+      space.write([{ table: "notes", id: "n2", op: "delete" }], undefined); // seq 3, deleted_at 100
+
+      clock.now = 1000; // cutoff = 500: seq 3 expired, seq 2 not yet
+      expect(space.compact()).toBe(3);
+      // Cursor 2 is below horizon 3 and must snapshot; cursor 3 gets an empty delta.
+      expect(
+        space.sync({ protocol: 2, client: "c1", cursor: 2, writes: [] }, undefined).snapshot,
+      ).toBe(true);
+      expect(
+        space.sync({ protocol: 2, client: "c1", cursor: 3, writes: [] }, undefined).snapshot,
+      ).toBe(false);
+    });
+
+    test("migrating a legacy database backfills tombstone deleted_at from _log and preserves space id", () => {
+      const driver = bunSqlite(":memory:");
+      driver.exec(
+        "CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, author TEXT)",
+      );
+      driver.exec(
+        "CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL)",
+      );
+      driver.exec(
+        'CREATE TABLE _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("table", id))',
+      );
+      driver.exec("CREATE INDEX _changes_seq ON _changes (seq)");
+      driver.exec("CREATE TABLE _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)");
+      driver.exec(
+        'CREATE TABLE _log (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, client TEXT NOT NULL, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, "values" TEXT)',
+      );
+      driver.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value)");
+      driver.exec(
+        "INSERT INTO _meta (key, value) VALUES ('head', 2), ('horizon', 0), ('compacted_at', 0), ('space', 'keep-space')",
+      );
+      driver.exec("INSERT INTO _clients (client, seq) VALUES ('c1', 9)");
+      driver.exec("INSERT INTO _changes (\"table\", id, seq, deleted) VALUES ('notes', 'gone', 1, 1)");
+      driver.exec(
+        "INSERT INTO _changes (\"table\", id, seq, deleted) VALUES ('notes', 'fallback', 2, 1)",
+      );
+      driver.exec(
+        "INSERT INTO _log (seq, at, client, \"table\", id, op, \"values\") VALUES (1, 1000, 'c1', 'notes', 'gone', 'delete', NULL)",
+      );
+
+      const clock = { now: 50_000 };
+      const space = createSpace(driver, schema, { now: () => clock.now, retention: 10 * DAY });
+      space.migrate();
+      expect(space.space()).toBe("keep-space");
+      expect(
+        driver.exec('SELECT id, deleted_at FROM _changes ORDER BY seq'),
+      ).toEqual([
+        { id: "gone", deleted_at: 1000 },
+        { id: "fallback", deleted_at: 50_000 },
+      ]);
+
+      // Advance past 'gone' retention (1000 + 10d) but before 'fallback' (50_000 + 10d).
+      clock.now = 1000 + 10 * DAY + 1;
+      expect(space.compact()).toBe(1);
+      expect(driver.exec('SELECT id FROM _changes')).toEqual([{ id: "fallback" }]);
+    });
+
+    test("serverMigration runs once per descriptor and re-runs when descriptor changes", () => {
+      const driver = bunSqlite(":memory:");
+      let runs = 0;
+      const v1 = createSpace(driver, schema, {
+        serverMigration: {
+          descriptor: "v1",
+          apply(d, server) {
+            runs++;
+            d.exec("CREATE TABLE IF NOT EXISTS _extra (k TEXT PRIMARY KEY)");
+            server.put("notes", "seed", { owner: "sys", title: "seeded" });
+          },
+        },
+      });
+      v1.migrate();
+      v1.migrate();
+      expect(runs).toBe(1);
+      expect(v1.head()).toBe(1);
+
+      const v2 = createSpace(driver, schema, {
+        serverMigration: {
+          descriptor: "v2",
+          apply(d) {
+            runs++;
+            d.exec("CREATE INDEX IF NOT EXISTS _extra_idx ON _extra (k)");
+          },
+        },
+      });
+      v2.migrate();
+      v2.migrate();
+      expect(runs).toBe(2);
+    });
+
+    test("QuotaExceededError inside admit rolls back the transaction instead of becoming a refusal", () => {
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema, {
+        hooks: {
+          admit(write) {
+            if (write.id === "n2") {
+              throw new QuotaExceededError({
+                day: "2026-12-06",
+                dimension: "rows_read",
+                count: 250_001,
+                limit: 250_000,
+                retryAfterSeconds: 600,
+              });
+            }
+            return write;
+          },
+        },
+      });
+      space.migrate();
+      expect(() =>
+        space.sync(
+          {
+            protocol: 2,
+            client: "c1",
+            cursor: 0,
+            writes: [
+              put(1, "n1", { owner: "ann", title: "first" }),
+              put(2, "n2", { owner: "ann", title: "trips" }),
+            ],
+          },
+          undefined,
+        ),
+      ).toThrow(QuotaExceededError);
+      expect(driver.exec("SELECT id FROM notes")).toEqual([]);
+      expect(space.head()).toBe(0);
+    });
+
+    test("empty pull at current head skips view and preserves acked, and onHead fires only on commit", () => {
+      const driver = bunSqlite(":memory:");
+      const heads: number[] = [];
+      let viewCalls = 0;
+      const space = createSpace<Context>(driver, schema, {
+        onHead: (h) => heads.push(h),
+        hooks: {
+          admit: (write, { user }) =>
+            write.op === "put" && write.values.owner !== user ? "denied" : write,
+          view: ({ user }) => {
+            viewCalls++;
+            return { sees: (_t, v) => v.owner === user };
+          },
+        },
+      });
+      space.migrate();
+
+      const first = space.sync(
+        {
+          protocol: 2,
+          client: "c1",
+          cursor: 0,
+          writes: [put(1, "n1", { owner: "ann", title: "hi" })],
+        },
+        { user: "ann" },
+      );
+      expect(heads).toEqual([1]);
+      expect(viewCalls).toBe(1);
+
+      const empty = space.sync(
+        { protocol: 2, client: "c1", cursor: first.head, space: first.space, writes: [] },
+        { user: "ann" },
+      );
+      expect(empty).toEqual({
+        head: 1,
+        acked: 1,
+        rejected: [],
+        snapshot: false,
+        rows: [],
+        next: null,
+        space: first.space,
+      });
+      expect(viewCalls).toBe(1);
+      expect(heads).toEqual([1]);
+
+      // Atomic refusal rolls back and must not fire onHead.
+      const refused = space.write(
+        [
+          { table: "notes", id: "n2", op: "put", values: { owner: "ann", title: "ok" } },
+          { table: "notes", id: "n3", op: "put", values: { owner: "bob", title: "nope" } },
+        ],
+        { user: "ann" },
+        { atomic: true },
+      );
+      expect(refused.rejected).toHaveLength(1);
+      expect(heads).toEqual([1]);
     });
   });
 });

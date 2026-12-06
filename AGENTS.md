@@ -14,6 +14,13 @@ Full rules in [`docs/decisions/workflow.md`](docs/decisions/workflow.md).
 - `packages/client-web/web.test.ts` is the browser-runtime exception the `tests` skill allows: sync logic that runs only in a page, a worker and OPFS. It never drives UI, never runs in a hook, and runs as its own CI job (`bun run test:web`).
 - After a PR merges, bump the sync-engine pin in every repo that depends on it (today `a-better-me`: `bun.lock` and `Package.resolved`). Commit the bump straight to that repo's `master`; open a PR there only when the merge broke the protocol, an API or a schema consumers use.
 
+# Durable Object & SQLite rules
+
+- Never add an unbounded SQLite table, log, or unindexed lookup on a hot sync or server path.
+- Keep `sync.migrate()` behind `_meta['server_schema']` (one PK lookup on wake); catch only the exact missing-`_meta` error, never quota or storage errors.
+- Route every Durable Object SQLite query through `meteredStorage` (`sync-engine/cloudflare`) so `durableDriver` and Drizzle share one quota meter and circuit breaker; never bypass `sync-engine/no-raw-do-sql` or `sync-engine/no-unmetered-driver` outside the composition root.
+- Whenever you add or change a server SQL query, index, or migration, run `bun run db:check` and add the hot query to `scripts/db-check.ts`.
+
 # Stack
 
 - Runtime: Bun
