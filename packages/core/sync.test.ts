@@ -1659,5 +1659,55 @@ describe("space hooks", () => {
       expect(refused.rejected).toHaveLength(1);
       expect(heads).toEqual([1]);
     });
+
+    test("upgrading a legacy database backfills tombstone deleted_at from _log, drops _log, and preserves space and replay state", () => {
+      const driver = bunSqlite(":memory:");
+      driver.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL)");
+      driver.exec('CREATE TABLE _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("table", id))');
+      driver.exec("CREATE INDEX _changes_seq ON _changes (seq)");
+      driver.exec("CREATE TABLE _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)");
+      driver.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value)");
+      driver.exec(
+        'CREATE TABLE _log (seq INTEGER PRIMARY KEY, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, client TEXT NOT NULL, at INTEGER NOT NULL)',
+      );
+      driver.exec("INSERT INTO _meta (key, value) VALUES ('space', 'legacy-space'), ('head', 5), ('horizon', 0)");
+      driver.exec("INSERT INTO _clients (client, seq) VALUES ('dev-1', 2)");
+      driver.exec("INSERT INTO notes (id, owner, title) VALUES ('n2', 'ann', 'live')");
+      driver.exec('INSERT INTO _changes ("table", id, seq, deleted) VALUES (\'notes\', \'n1\', 3, 1), (\'notes\', \'n2\', 5, 0)');
+      driver.exec(
+        'INSERT INTO _log (seq, "table", id, op, client, at) VALUES (3, \'notes\', \'n1\', \'delete\', \'dev-1\', 1000), (5, \'notes\', \'n2\', \'put\', \'dev-1\', 2000)',
+      );
+
+      let clock = 5000;
+      const space = createSpace(driver, schema, { now: () => clock, retention: 1000 });
+      space.migrate();
+
+      // Legacy _log is dropped while tombstone timestamp, space id, client acks, and live rows stay intact.
+      expect(
+        driver.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_log'"),
+      ).toEqual([]);
+      expect(space.space()).toBe("legacy-space");
+      expect(
+        driver.exec('SELECT id, deleted, deleted_at FROM _changes ORDER BY seq'),
+      ).toEqual([
+        { id: "n1", deleted: 1, deleted_at: 1000 },
+        { id: "n2", deleted: 0, deleted_at: null },
+      ]);
+      // Replaying seq <= 2 from dev-1 is still deduplicated via _clients.
+      const replayed = space.sync(
+        {
+          protocol: 2,
+          client: "dev-1",
+          cursor: 5,
+          space: "legacy-space",
+          writes: [put(2, "n3", { owner: "ann", title: "duplicate" })],
+        },
+        undefined,
+      );
+      expect(replayed.acked).toBe(2);
+      expect(driver.exec("SELECT id FROM notes ORDER BY id")).toEqual([{ id: "n2" }]);
+      // Expired tombstone n1 (deleted_at 1000 < 5000 - 1000) compacts and advances horizon to 3.
+      expect(space.compact()).toBe(3);
+    });
   });
 });

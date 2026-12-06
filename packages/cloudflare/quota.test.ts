@@ -326,4 +326,54 @@ describe("meteredStorage and quota breaker", () => {
     clock.now = Date.UTC(2026, 11, 7, 0, 0, 1);
     expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
   });
+
+  test("native Cloudflare free-tier SQLite quota errors latch tripped cleanly instead of crashing", async () => {
+    const clock = { now: Date.UTC(2026, 11, 6, 23, 6, 0) };
+    const webhooks: string[] = [];
+    const failingStorage = {
+      sql: {
+        get databaseSize() {
+          return 0;
+        },
+        exec() {
+          throw new Error("Exceeded allowed rows read in Durable Objects free tier.");
+        },
+      },
+      transactionSync<T>(fn: () => T) {
+        return fn();
+      },
+    } as unknown as DurableObjectStorage;
+
+    const { storage, quota } = meteredStorage(failingStorage, {
+      project: "shopalotl",
+      tripSecret: "trip-secret",
+      webhook: { url: "https://t3.test/hook", secret: "hmac-secret" },
+      now: () => clock.now,
+      fetch: (async () => {
+        webhooks.push("called");
+        return new Response("ok");
+      }) as unknown as typeof fetch,
+    });
+
+    // isTripped() must latch and answer true without throwing even when SQLite refuses all reads.
+    expect(quota.isTripped()).toBe(true);
+    expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
+    expect(() => storage.sql.exec("SELECT 1")).toThrow(QuotaExceededError);
+    // Innocent projects do not fire their own review webhook for an account-wide Cloudflare free-tier block.
+    expect(webhooks).toEqual([]);
+
+    // /internal/quota-trip still validates auth cleanly instead of 500ing.
+    const unauth = await quota.handleQuotaTrip(
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, { method: "POST" }),
+    );
+    expect(unauth.status).toBe(401);
+    const authed = await quota.handleQuotaTrip(
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer trip-secret", "Content-Type": "application/json" },
+        body: JSON.stringify({ day: "2026-12-06" }),
+      }),
+    );
+    expect(authed.status).toBe(200);
+  });
 });

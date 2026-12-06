@@ -145,7 +145,7 @@ const CHANGES_DELETED_AT_INDEX =
 const SERVER_DDL = [...SERVER_BASE_DDL, CHANGES_DELETED_AT_INDEX];
 
 /** Bump whenever server-side engine DDL or data migrations change. */
-export const ENGINE_SERVER_MIGRATION_REV = "2";
+export const ENGINE_SERVER_MIGRATION_REV = "3";
 
 export function serverSchemaFingerprint(schema: Schema, descriptor?: string): string {
   const canonical = {
@@ -240,8 +240,8 @@ export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "cli
 
 /**
  * Upgrades server engine tables created before `deleted_at` existed, backfilling existing tombstones from `_log.at`
- * by primary key `seq` (falling back to `now` if `_log` is absent or missing an entry) before creating the partial
- * tombstone expiry index.
+ * by primary key `seq` (falling back to `now` if `_log` is absent or missing an entry), creating the partial
+ * tombstone expiry index, and dropping the retired `_log` table to reclaim storage.
  */
 export function migrateServerEngine(driver: SqlDriver, now: number): void {
   const cols = new Set(driver.exec("PRAGMA table_info(_changes)").map((row) => String(row.name)));
@@ -261,4 +261,5 @@ export function migrateServerEngine(driver: SqlDriver, now: number): void {
     ]);
   }
   driver.exec(CHANGES_DELETED_AT_INDEX);
+  driver.exec("DROP TABLE IF EXISTS _log");
 }

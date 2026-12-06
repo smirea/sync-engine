@@ -29,6 +29,7 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
   protected readonly driver: SqlDriver;
   protected readonly quota: QuotaController | null;
   protected readonly space: Space;
+  protected migrated = false;
 
   constructor(ctx: DurableObjectState, env: Env, schema: Schema, options?: SpaceObjectOptions) {
     super(ctx, env);
@@ -56,12 +57,19 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       try {
         this.space.migrate();
+        this.migrated = true;
       } catch (error) {
         // Keep the DO constructible while tripped so /internal/quota-trip and 503 responses still answer cleanly.
         if (!isQuotaExceededError(error)) throw error;
       }
     });
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  protected ensureMigrated(): void {
+    if (this.migrated) return;
+    this.space.migrate();
+    this.migrated = true;
   }
 
   override async fetch(request: Request): Promise<Response> {
@@ -71,6 +79,7 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
     }
     try {
       this.quota?.assertAdmitted();
+      this.ensureMigrated();
       if (request.method === "POST" && pathname === "/sync") {
         return await syncOverHttp(this.space, request);
       }

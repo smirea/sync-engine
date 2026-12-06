@@ -20,6 +20,18 @@ export const QUOTA_SIGNATURE_HEADER = "X-Quota-Signature";
 const DAY_MS = 86_400_000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** Recognizes Cloudflare's native Durable Object SQLite free-tier quota errors so DOs degrade to 503 instead of 500. */
+function isCloudflareQuotaError(error: unknown): QuotaDimension | null {
+  const message = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (!message.includes("exceeded") && !message.includes("quota") && !message.includes("free tier")) {
+    return null;
+  }
+  if (message.includes("rows written") || message.includes("row written")) return "rows_written";
+  if (message.includes("rows read") || message.includes("row read")) return "rows_read";
+  if (message.includes("durable objects free tier")) return "rows_read";
+  return null;
+}
+
 export type QuotaLimits = {
   rowsRead?: number;
   rowsWritten?: number;
@@ -236,6 +248,15 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     persistedTripped = false;
   }
 
+  function latchCloudflareQuota(dim: QuotaDimension) {
+    state.tripped = true;
+    state.trippedDimension = dim;
+    state.trippedAt = now();
+    // Cloudflare already rejected SQLite account-wide; skip persisting to SQLite and avoid blaming an innocent project.
+    persistedTripped = true;
+    state.notifiedDay = state.day;
+  }
+
   function ensureLoaded() {
     if (loaded) {
       rolloverIfNeeded();
@@ -280,6 +301,11 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         persistedTripped = false;
       }
     } catch (error) {
+      const cfDim = isCloudflareQuotaError(error);
+      if (cfDim) {
+        latchCloudflareQuota(cfDim);
+        return;
+      }
       if (!isMissingMetaTableError(error)) {
         loaded = false;
         throw error;
@@ -414,41 +440,46 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     };
     sample();
 
+    const runMetered = <R>(fn: () => R): R => {
+      try {
+        return fn();
+      } catch (error) {
+        const cfDim = isCloudflareQuotaError(error);
+        if (cfDim) {
+          latchCloudflareQuota(cfDim);
+          throw makeTrippedError();
+        }
+        throw error;
+      } finally {
+        if (!state.tripped) sample();
+      }
+    };
+
     const wrapRawIterator = <U>(rawIter: IterableIterator<U> & { toArray?: () => U[] }) => {
       const wrapped: IterableIterator<U> & { toArray(): U[] } = {
         next() {
-          try {
-            return rawIter.next();
-          } finally {
-            sample();
-          }
+          return runMetered(() => rawIter.next());
         },
         return(value?: unknown) {
-          try {
-            return rawIter.return
+          return runMetered(() =>
+            rawIter.return
               ? rawIter.return(value as never)
-              : { done: true as const, value: value as never };
-          } finally {
-            sample();
-          }
+              : { done: true as const, value: value as never },
+          );
         },
         throw(err?: unknown) {
-          try {
+          return runMetered(() => {
             if (rawIter.throw) return rawIter.throw(err);
             throw err;
-          } finally {
-            sample();
-          }
+          });
         },
         toArray() {
-          try {
+          return runMetered(() => {
             if (typeof rawIter.toArray === "function") return rawIter.toArray();
             const out: U[] = [];
             for (const row of rawIter) out.push(row);
             return out;
-          } finally {
-            sample();
-          }
+          });
         },
         [Symbol.iterator]() {
           return wrapped;
@@ -468,18 +499,10 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         return cursor.rowsWritten;
       },
       toArray() {
-        try {
-          return cursor.toArray();
-        } finally {
-          sample();
-        }
+        return runMetered(() => cursor.toArray());
       },
       one() {
-        try {
-          return cursor.one();
-        } finally {
-          sample();
-        }
+        return runMetered(() => cursor.one());
       },
       raw() {
         const inner = cursor.raw() as unknown as IterableIterator<unknown[]> & {
@@ -488,38 +511,26 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         return wrapRawIterator(inner);
       },
       next() {
-        try {
-          return cursor.next();
-        } finally {
-          sample();
-        }
+        return runMetered(() => cursor.next());
       },
       [Symbol.iterator]() {
         const inner = cursor[Symbol.iterator]();
         return {
           next() {
-            try {
-              return inner.next();
-            } finally {
-              sample();
-            }
+            return runMetered(() => inner.next());
           },
           return(value?: unknown) {
-            try {
-              return inner.return
+            return runMetered(() =>
+              inner.return
                 ? inner.return(value as never)
-                : { done: true as const, value: value as never };
-            } finally {
-              sample();
-            }
+                : { done: true as const, value: value as never },
+            );
           },
           throw(err?: unknown) {
-            try {
+            return runMetered(() => {
               if (inner.throw) return inner.throw(err);
               throw err;
-            } finally {
-              sample();
-            }
+            });
           },
           [Symbol.iterator]() {
             return this;
@@ -536,8 +547,17 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     },
     exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
       assertAdmitted();
-      const cursor = rawSql.exec<T>(query, ...bindings);
-      return wrapCursor(cursor);
+      try {
+        const cursor = rawSql.exec<T>(query, ...bindings);
+        return wrapCursor(cursor);
+      } catch (error) {
+        const cfDim = isCloudflareQuotaError(error);
+        if (cfDim) {
+          latchCloudflareQuota(cfDim);
+          throw makeTrippedError();
+        }
+        throw error;
+      }
     },
   };
 
