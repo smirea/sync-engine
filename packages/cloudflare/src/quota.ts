@@ -88,7 +88,8 @@ export type QuotaController = {
   flush(): void;
   /**
    * Reopens today's budget: zeroes both counters, clears the trip, and lets a later trip today alert again. A native
-   * Cloudflare cooldown stays, since that limit is the platform's. Answers the fresh snapshot.
+   * Cloudflare cooldown stays, since that limit is the platform's. Answers the fresh snapshot. Throws inside a
+   * transaction.
    */
   reset(): QuotaSnapshot;
 };
@@ -752,6 +753,8 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       if (txDepth === 0) persistStateBestEffort();
     },
     reset() {
+      // A rollback would undo the persisted reset while memory kept it, and the trip would return after eviction.
+      if (txDepth > 0) throw new Error("quota.reset() must run outside a transaction");
       ensureLoaded();
       state = {
         ...state,

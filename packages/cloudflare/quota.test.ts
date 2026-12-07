@@ -327,7 +327,7 @@ describe("meteredStorage and quota breaker", () => {
     expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
   });
 
-  test("a reset reopens a tripped meter with a fresh budget, survives eviction, and a later trip alerts again", async () => {
+  test("a reset reopens a tripped meter with a fresh budget, survives eviction, refuses to run inside a transaction, and a later trip alerts again", async () => {
     const sqlite = new Database(":memory:");
     sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
     for (let i = 0; i < 6; i++) sqlite.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
@@ -349,6 +349,7 @@ describe("meteredStorage and quota breaker", () => {
     const readAll = (storage: DurableStorage) => storage.sql.exec("SELECT id FROM items").toArray();
 
     const first = open();
+    expect(() => first.storage.transactionSync(() => first.quota.reset())).toThrow("outside a transaction");
     readAll(first.storage);
     expect(() => readAll(first.storage)).toThrow(QuotaExceededError);
     expect(first.quota.reset()).toMatchObject({ tripped: false, rowsRead: 0, rowsWritten: 0 });
