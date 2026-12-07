@@ -5,6 +5,7 @@ import type { SyncStatus } from "../../client/src/index.ts";
 import {
   SyncWebError,
   type Call,
+  type FromTab,
   type Input,
   type Kind,
   type Output,
@@ -70,6 +71,16 @@ export function openSyncDatabase({ worker }: { worker: Worker }): WebDatabase {
   });
   worker.addEventListener("error", (event) => fail(new SyncWebError("open-failed", event.message)));
 
+  // Dedicated workers have no `document` and unreliable `online` delivery across browsers; forward both from the page.
+  const sendWake = () => {
+    if (!closed) worker.postMessage({ kind: "wake" } satisfies FromTab);
+  };
+  const onVisibility = () => {
+    if (globalThis.document?.visibilityState === "visible") sendWake();
+  };
+  globalThis.document?.addEventListener("visibilitychange", onVisibility);
+  globalThis.window?.addEventListener("online", sendWake);
+
   function call<K extends Kind>(kind: K, input: Input<K>): Promise<Output<K>> {
     if (closed) return Promise.reject(new SyncWebError("closed", "the database is closed"));
     const id = next++;
@@ -96,6 +107,8 @@ export function openSyncDatabase({ worker }: { worker: Worker }): WebDatabase {
       return () => void statusListeners.delete(listener);
     },
     async close() {
+      globalThis.document?.removeEventListener("visibilitychange", onVisibility);
+      globalThis.window?.removeEventListener("online", sendWake);
       await call("close", {});
       closed = true;
       worker.terminate();

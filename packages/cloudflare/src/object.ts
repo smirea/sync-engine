@@ -89,6 +89,7 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
         }
         const { 0: client, 1: server } = new WebSocketPair();
         this.ctx.acceptWebSocket(server);
+        server.send(JSON.stringify({ head: this.space.head(), space: this.space.space() }));
         const offered = request.headers
           .get("sec-websocket-protocol")
           ?.split(",")

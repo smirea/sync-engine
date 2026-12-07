@@ -233,7 +233,7 @@ A `{ "protocol": 1, ... }` request is served as before: a snapshot carries every
 
 ## Live updates
 
-The server exposes a WebSocket at `/live` with the same authorization. After any sync that advanced `head`, it sends `{"head": 57}` to every connected client, the writer included. A client pulls when `head > cursor`. The message carries nothing else, so a lost message only delays a pull until the next trigger (launch, foreground, network regained, a local write, a periodic timer).
+The server exposes a WebSocket at `/live` with the same authorization. Immediately upon accepting a connection, it sends `{"head": 57, "space": "6f1c..."}` so a reconnecting client already at that `(head, space)` with no pending writes, snapshot, or refresh can skip `POST /sync` (older servers that omit the greeting fall back to a pull after 1 s). After any sync that advanced `head`, it sends `{"head": 57}` to every connected client, the writer included. A client pulls when `head > cursor` (deferring nudges that arrive mid-sync until that sync settles), when `space` differs, or when `head < cursor`. Clients keep the socket alive with `ping`/`pong` (text `"ping"`/`"pong"` via edge auto-response in browsers, RFC 6455 protocol pings in Swift) and do not run a periodic HTTP poll while the socket is healthy, falling back to HTTP pulls only while the socket is disconnected.
 
 ## What the Bend model covers
 

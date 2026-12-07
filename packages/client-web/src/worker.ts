@@ -11,6 +11,7 @@ import {
   type Call,
   type ErrorCode,
   type Failure,
+  type FromTab,
   type HostKind,
   type QueryResult,
   type Reply,
@@ -29,8 +30,9 @@ export type SyncWorkerOptions = {
   headers?: Record<string, string>;
   /** Runs in the host's worker before a sync that sends writes; see `SyncClientOptions.beforePush`. */
   beforePush?: () => Promise<void>;
-  interval?: number;
+  interval?: number | null;
   maxBackoff?: number;
+  pingInterval?: number;
   /** Where `sqlite3.wasm` is served from, when the bundler does not resolve it next to the worker script. */
   locateFile?: (file: string) => string;
 };
@@ -52,7 +54,7 @@ type Role =
 
 type WorkerScope = {
   postMessage(message: ToTab): void;
-  addEventListener(type: "message", listener: (event: MessageEvent<Call>) => void): void;
+  addEventListener(type: "message", listener: (event: MessageEvent<FromTab>) => void): void;
   close(): void;
 };
 type InitModule = (config: {
@@ -164,6 +166,7 @@ export function startSyncWorker(options: SyncWorkerOptions): void {
       beforePush: options.beforePush,
       interval: options.interval,
       maxBackoff: options.maxBackoff,
+      pingInterval: options.pingInterval,
     };
     const client = createSyncClient(clientOptions);
     client.migrate();
@@ -305,6 +308,14 @@ export function startSyncWorker(options: SyncWorkerOptions): void {
   }
 
   scope.addEventListener("message", async ({ data: call }) => {
+    if (call.kind === "wake") {
+      if (role.kind === "host") {
+        if (role.started) role.client.wake();
+      } else if (role.kind === "peer") {
+        bus.postMessage({ kind: "wake" } satisfies Bus);
+      }
+      return;
+    }
     if (call.kind === "setToken") {
       applyToken(call.token);
       bus.postMessage({ kind: "token", token: call.token } satisfies Bus);
@@ -369,6 +380,9 @@ export function startSyncWorker(options: SyncWorkerOptions): void {
         return;
       case "hello":
         if (role.kind === "host") bus.postMessage({ kind: "token", token } satisfies Bus);
+        return;
+      case "wake":
+        if (role.kind === "host" && role.started) role.client.wake();
     }
   });
 }

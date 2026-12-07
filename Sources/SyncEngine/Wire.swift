@@ -92,6 +92,7 @@ struct SyncResponse: Codable, Equatable, Sendable {
 
 struct LiveMessage: Codable, Sendable {
     let head: Int
+    var space: String? = nil
 }
 
 struct OutboxRow: Equatable, Sendable {

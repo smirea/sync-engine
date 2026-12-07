@@ -317,6 +317,28 @@ struct ClientTests {
             #expect((error as NSError).code == Int(ECONNREFUSED))
         }
     }
+
+    @Test func aLiveGreetingMatchingHeadAndSpaceSkipsPullWhileNewerHeadOrSpacePulls() async throws {
+        let (client, _) = try client()
+        StubServer.reset(StubServer.json(200, Fixture.response(head: 5, rows: [], space: "space-a")))
+        await client.sync()
+        #expect(StubServer.received.count == 1)
+
+        // Matching (head, space) greeting cancels the open-sync fallback without scheduling a pull.
+        client.socketOpened()
+        #expect(client.hasOpenSyncFallback)
+        client.received(message: LiveMessage(head: 5, space: "space-a"))
+        #expect(!client.hasOpenSyncFallback)
+        #expect(!client.hasScheduledSync)
+
+        // LiveMessage decodes both bare `{head}` nudges and `{head, space}` greetings.
+        let bare = try JSONDecoder().decode(LiveMessage.self, from: Data(#"{"head":9}"#.utf8))
+        #expect(bare.head == 9)
+        #expect(bare.space == nil)
+        let greeting = try JSONDecoder().decode(LiveMessage.self, from: Data(#"{"head":5,"space":"space-a"}"#.utf8))
+        #expect(greeting.head == 5)
+        #expect(greeting.space == "space-a")
+    }
 }
 
 private actor Calls {

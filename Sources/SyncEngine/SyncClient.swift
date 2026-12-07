@@ -31,8 +31,11 @@ public final class SyncClient {
     @ObservationIgnored private let beforePush: (@Sendable () async throws -> Void)?
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private let cooldownJitter: @Sendable () -> TimeInterval
+    @ObservationIgnored private let pingInterval: Duration
     @ObservationIgnored private let log = Logger(subsystem: "sync-engine", category: "client")
     @ObservationIgnored private var clientID = ""
+    @ObservationIgnored private var spaceID = ""
+    @ObservationIgnored private var needsRefresh = false
     @ObservationIgnored private var outbox: AnyDatabaseCancellable?
     @ObservationIgnored private var highestOutboxSeq = 0
     @ObservationIgnored private var liveHead = 0
@@ -43,10 +46,10 @@ public final class SyncClient {
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var chain: Task<Void, Never>?
     @ObservationIgnored private var scheduled: Task<Void, Never>?
+    @ObservationIgnored private var openSync: Task<Void, Never>?
     @ObservationIgnored private var cooldownTask: Task<Void, Never>?
     @ObservationIgnored private var due: ContinuousClock.Instant?
     @ObservationIgnored private var live: Task<Void, Never>?
-    @ObservationIgnored private var periodic: Task<Void, Never>?
     @ObservationIgnored private var triggers: [Task<Void, Never>] = []
     @ObservationIgnored private var socket: URLSessionWebSocketTask?
     @ObservationIgnored private var monitor: NWPathMonitor?
@@ -63,7 +66,8 @@ public final class SyncClient {
         headers: [String: String] = [:],
         beforePush: (@Sendable () async throws -> Void)? = nil,
         now: @escaping @Sendable () -> Date = Date.init,
-        cooldownJitter: @escaping @Sendable () -> TimeInterval = { Double.random(in: 0..<60) }
+        cooldownJitter: @escaping @Sendable () -> TimeInterval = { Double.random(in: 0..<60) },
+        pingInterval: Duration = .seconds(30)
     ) {
         self.database = database
         store = SyncStore(schema: schema)
@@ -74,6 +78,7 @@ public final class SyncClient {
         self.beforePush = beforePush
         self.now = now
         self.cooldownJitter = cooldownJitter
+        self.pingInterval = pingInterval
     }
 
     isolated deinit {
@@ -88,7 +93,7 @@ public final class SyncClient {
     public func migrate() throws {
         let store = store
         let currentNow = now()
-        let (client, cursor, paging, notBefore) = try database.write { db in
+        let (client, cursor, space, paging, refreshing, notBefore) = try database.write { db in
             try store.migrate(db)
             let stored = try store.notBefore(db)
             let active: Date?
@@ -98,11 +103,20 @@ public final class SyncClient {
                 if stored != nil { try store.setNotBefore(nil, db) }
                 active = nil
             }
-            return (try store.meta("client", db) ?? "", try store.cursor(db), try store.snapshot(db) != nil, active)
+            return (
+                try store.meta("client", db) ?? "",
+                try store.cursor(db),
+                try store.meta("space", db) ?? "",
+                try store.snapshot(db) != nil,
+                try store.refresh(db) != nil,
+                active
+            )
         }
         clientID = client
         head = cursor
+        spaceID = space
         snapshotRows = paging ? 0 : nil
+        needsRefresh = refreshing
         pausedUntil = notBefore
         guard outbox == nil else { return }
         outbox = ValueObservation
@@ -142,7 +156,7 @@ public final class SyncClient {
             reconcileLoops()
         } else {
             reconcileLoops()
-            schedule(after: .zero)
+            if needsLocalSync { schedule(after: .zero) }
         }
     }
 
@@ -158,10 +172,14 @@ public final class SyncClient {
         }
         clientID = client
         head = 0
+        spaceID = ""
         liveHead = 0
         rejected = []
         snapshotRows = nil
+        needsRefresh = false
         pausedUntil = nil
+        openSync?.cancel()
+        openSync = nil
         cooldownTask?.cancel()
         cooldownTask = nil
         status = .idle
@@ -259,12 +277,21 @@ public final class SyncClient {
                     return
                 }
                 let acked = response.acked >= collected.sent ? max(response.acked, collected.highest) : response.acked
-                let (more, applied, paging) = try await database.write { db in
-                    (try store.apply(response, acked: acked, db), try store.cursor(db), try store.snapshot(db) != nil)
+                let (more, applied, appliedSpace, paging, refreshing) = try await database.write { db in
+                    (
+                        try store.apply(response, acked: acked, db),
+                        try store.cursor(db),
+                        try store.meta("space", db) ?? "",
+                        try store.snapshot(db) != nil,
+                        try store.refresh(db) != nil
+                    )
                 }
                 let refused = response.rejected.map { SyncRejection(table: $0.table, id: $0.id, reason: $0.reason) }
                 if !refused.isEmpty { rejected = Array((refused + rejected).prefix(20)) }
                 snapshotRows = paging ? (snapshotRows ?? 0) + response.rows.count : nil
+                needsRefresh = refreshing
+                if appliedSpace != spaceID { liveHead = 0 }
+                spaceID = appliedSpace
                 head = applied
                 guard more else { break }
                 collected = Collected(writes: [], highest: 0)
@@ -404,16 +431,13 @@ public final class SyncClient {
     /// A refused token is tried again only by the public `sync()`, never by a retry, a local write or a trigger.
     private var wantsLoops: Bool { running && foreground && authorized && activeCooldown() == nil }
 
+    private var needsLocalSync: Bool {
+        head == 0 || spaceID.isEmpty || pending > 0 || snapshotRows != nil || needsRefresh
+    }
+
     private func reconcileLoops() {
         if wantsLoops, live == nil {
             live = liveLoop()
-            periodic = Task { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(300))
-                    guard !Task.isCancelled, let self else { return }
-                    await enqueue()
-                }
-            }
         } else if !wantsLoops {
             haltLoops()
         }
@@ -422,8 +446,8 @@ public final class SyncClient {
     private func haltLoops() {
         live?.cancel()
         live = nil
-        periodic?.cancel()
-        periodic = nil
+        openSync?.cancel()
+        openSync = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
     }
@@ -434,19 +458,22 @@ public final class SyncClient {
     }
 
     private func liveLoop() -> Task<Void, Never> {
-        let onOpen: @Sendable () -> Void = { [weak self] in
-            Task { @MainActor in self?.schedule(after: .zero) }
+        let pingInterval = pingInterval
+        let onOpen: @Sendable () async -> Void = { [weak self] in
+            await self?.socketOpened()
         }
-        let onHead: @Sendable (Int) -> Void = { [weak self] head in
-            Task { @MainActor in self?.received(head: head) }
+        let onMessage: @Sendable (LiveMessage) async -> Void = { [weak self] message in
+            await self?.received(message: message)
         }
         return Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {
                 guard let socket = self?.openSocket() else { return }
-                let connected = await Self.listen(to: socket, onOpen: onOpen, onHead: onHead)
+                let connected = await Self.listen(to: socket, pingInterval: pingInterval, onOpen: onOpen, onMessage: onMessage)
                 do {
                     guard let self else { return }
+                    openSync?.cancel()
+                    openSync = nil
                     let http = socket.response as? HTTPURLResponse
                     if http?.statusCode == 401 {
                         unauthorized()
@@ -484,19 +511,30 @@ public final class SyncClient {
     /// Receives until the socket fails. Pings keep NAT and proxy idle timeouts from dropping it, and the first pong
     /// or message counts as connected so the backoff resets and a sync covers nudges missed while disconnected.
     /// Holds no reference to the client.
-    private nonisolated static func listen(to socket: URLSessionWebSocketTask, onOpen: @escaping @Sendable () -> Void, onHead: @escaping @Sendable (Int) -> Void) async -> Bool {
+    private nonisolated static func listen(
+        to socket: URLSessionWebSocketTask,
+        pingInterval: Duration,
+        onOpen: @escaping @Sendable () async -> Void,
+        onMessage: @escaping @Sendable (LiveMessage) async -> Void
+    ) async -> Bool {
         var connected = false
         let pinger = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                try? await socket.ping()
+                try? await Task.sleep(for: pingInterval)
+                guard !Task.isCancelled else { return }
+                do {
+                    try await socket.ping()
+                } catch {
+                    socket.cancel(with: .goingAway, reason: nil)
+                    return
+                }
             }
         }
         defer { pinger.cancel() }
         do {
             try await socket.ping()
             connected = true
-            onOpen()
+            await onOpen()
             while true {
                 let data = switch try await socket.receive() {
                 case let .string(text): Data(text.utf8)
@@ -504,19 +542,57 @@ public final class SyncClient {
                 @unknown default: Data()
                 }
                 connected = true
-                if let message = try? JSONDecoder().decode(LiveMessage.self, from: data) { onHead(message.head) }
+                if let message = try? JSONDecoder().decode(LiveMessage.self, from: data) { await onMessage(message) }
             }
         } catch {
             return connected
         }
     }
 
+    func socketOpened() {
+        openSync?.cancel()
+        openSync = nil
+        if needsLocalSync {
+            schedule(after: .zero)
+            return
+        }
+        // Servers greet with `{ head, space }` on accept; fall back to a pull for older servers.
+        openSync = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            openSync = nil
+            schedule(after: .zero)
+        }
+    }
+
     /// The server tells the writer too, usually before its own response is applied, so a head seen during a sync is
     /// checked again after that sync instead of pulled at once.
-    private func received(head: Int) {
-        liveHead = max(liveHead, head)
-        if status != .syncing, liveHead > self.head { schedule(after: .zero) }
+    func received(message: LiveMessage) {
+        if let space = message.space {
+            openSync?.cancel()
+            openSync = nil
+            if space != spaceID {
+                liveHead = 0
+                schedule(after: .zero)
+                return
+            }
+            if message.head == head && !needsLocalSync { return }
+            if message.head < head {
+                liveHead = 0
+                schedule(after: .zero)
+                return
+            }
+        }
+        liveHead = max(liveHead, message.head)
+        if message.head > head {
+            openSync?.cancel()
+            openSync = nil
+            if status != .syncing { schedule(after: .zero) }
+        }
     }
+
+    var hasOpenSyncFallback: Bool { openSync != nil }
+    var hasScheduledSync: Bool { scheduled != nil }
 
     private func startTriggers() {
         let monitor = NWPathMonitor()
@@ -540,8 +616,15 @@ public final class SyncClient {
                     foreground = false
                     reconcileLoops()
                     let assertion = UIApplication.shared.beginBackgroundTask()
-                    await enqueue()
-                    UIApplication.shared.endBackgroundTask(assertion)
+                    defer { UIApplication.shared.endBackgroundTask(assertion) }
+                    let hasPending = (try? await database.read {
+                        try Int.fetchOne($0, sql: "SELECT 1 FROM _outbox LIMIT 1") != nil
+                    }) ?? (pending > 0)
+                    if hasPending {
+                        await enqueue()
+                    } else {
+                        await chain?.value
+                    }
                 }
             },
         ]
@@ -557,7 +640,7 @@ public final class SyncClient {
         }
         failures = 0
         reconnect()
-        await enqueue()
+        if needsLocalSync { await enqueue() }
     }
 
     private func pathChanged(satisfied: Bool) {
@@ -570,7 +653,7 @@ public final class SyncClient {
         }
         failures = 0
         reconnect()
-        schedule(after: .zero)
+        if needsLocalSync { schedule(after: .zero) }
     }
 }
 

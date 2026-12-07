@@ -20,18 +20,20 @@ export type SyncClientOptions = {
   headers?: Record<string, string>;
   fetch?: typeof fetch;
   WebSocket?: typeof WebSocket;
-  /** Milliseconds between periodic syncs while started. Default 5 minutes. */
-  interval?: number;
+  /** Milliseconds between periodic syncs while started. Disabled by default; set a positive number to poll. */
+  interval?: number | null;
   /**
    * Runs before a sync that sends writes, such as to upload files the rows name so a reader never sees a row before
    * what it points at. A throw fails the sync, which retries like any other failure, and the writes wait.
    */
   beforePush?: () => Promise<void>;
   /**
-   * Longest wait in milliseconds before a failed sync is retried or a dropped socket is reopened. Also the tick at
-   * which an open socket is pinged and a closed one pulls over HTTP, so an outage costs at most this per side.
+   * Longest wait in milliseconds before a failed sync is retried, a dropped socket is reopened, or a closed socket
+   * pulls over HTTP, so an outage costs at most this per side.
    */
   maxBackoff?: number;
+  /** Milliseconds between keepalive `ping` frames on an open socket. Default 30 seconds. */
+  pingInterval?: number;
   /** Clock used for `Retry-After` cooldowns. Defaults to `Date.now`. */
   now?: () => number;
   /** Random jitter (ms) added after a quota `Retry-After` window. Defaults to `0..60_000`. */
@@ -64,6 +66,12 @@ export type SyncClient = {
   stop(): void;
   markDirty(): void;
   /**
+   * Re-checks live connectivity after a tab becomes visible or the network returns: reconnects a dropped socket at
+   * once, probes an open one with a ping so a silently dead connection drops and reconnects, and pushes immediately if
+   * local work or a retry is waiting.
+   */
+  wake(): void;
+  /**
    * Lifts a quota pause before its `Retry-After`, such as once the server's quota was reset, and syncs at once if the
    * loop is running. A server still tripped answers 503 again and pauses it anew.
    */
@@ -91,15 +99,19 @@ type Run =
 
 type Live = {
   socket: WebSocket | null;
-  heard: boolean;
   backoff: number;
-  timers: ReturnType<typeof setTimeout>[];
+  timers: ReturnType<typeof setInterval>[];
   reconnect: ReturnType<typeof setTimeout> | null;
+  disconnectedPull: ReturnType<typeof setInterval> | null;
+  openSync: ReturnType<typeof setTimeout> | null;
+  probe: ReturnType<typeof setTimeout> | null;
 };
 
 const FIRST_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 15_000;
-const DEFAULT_POLL_INTERVAL_MS = 300_000;
+const DEFAULT_PING_INTERVAL_MS = 30_000;
+const PONG_TIMEOUT_MS = 10_000;
+const OPEN_GREETING_GRACE_MS = 1_000;
 const DIRTY_MS = 100;
 const DAY_MS = 86_400_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -131,6 +143,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   const Socket = options.WebSocket ?? globalThis.WebSocket;
   const maxBackoff = options.maxBackoff ?? MAX_BACKOFF_MS;
   const firstBackoff = Math.min(FIRST_BACKOFF_MS, maxBackoff);
+  const pingInterval = options.pingInterval ?? DEFAULT_PING_INTERVAL_MS;
+  const pongTimeout = Math.min(PONG_TIMEOUT_MS, pingInterval);
   const now = options.now ?? Date.now;
   const jitter = options.cooldownJitterMs ?? (() => Math.floor(Math.random() * 60_000));
   const listeners = new Set<(tables: ReadonlySet<string>) => void>();
@@ -149,6 +163,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let notBefore: number | null = null;
   let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   let live: Live | null = null;
+  let liveHead = 0;
   let snapshotRows = 0;
   // Tables changed by committed pages of a run that then failed; the next run that succeeds reports them.
   const touched = new Set<string>();
@@ -188,7 +203,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       if (!state || unauthorized) return;
       retryBackoff = firstBackoff;
       state.backoff = firstBackoff;
-      if (!state.socket && !state.reconnect) connect(state);
+      if (!state.socket && !state.reconnect) {
+        startDisconnectedPull(state);
+        connect(state);
+      }
       background();
     }, Math.min(delay, MAX_TIMEOUT_MS));
   }
@@ -202,6 +220,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       dirty = null;
     }
     if (live) {
+      clearDisconnectedPull(live);
+      clearOpenSync(live);
+      clearProbe(live);
       if (live.reconnect) {
         clearTimeout(live.reconnect);
         live.reconnect = null;
@@ -278,7 +299,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       done.resolve();
     };
     try {
+      const spaceBefore = core.space();
       const response = await once();
+      if (core.space() !== spaceBefore) liveHead = 0;
       retryBackoff = firstBackoff;
       // Settle before notifying so a listener reads the status of a finished sync.
       settle();
@@ -286,6 +309,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         const tables = new Set(touched);
         touched.clear();
         for (const listener of listeners) listener(tables);
+      }
+      if (live && liveHead > core.cursor() && !unauthorized && activeCooldown() === null) {
+        background();
       }
       return response;
     } catch (error) {
@@ -343,8 +369,79 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     }
   }
 
-  function connect(state: Live) {
+  function needsLocalSync(): boolean {
+    return (
+      core.cursor() === 0 ||
+      core.space() === "" ||
+      core.pending() > 0 ||
+      core.snapshot() !== null ||
+      core.refresh() !== null
+    );
+  }
+
+  function clearDisconnectedPull(state: Live) {
+    if (state.disconnectedPull) clearInterval(state.disconnectedPull);
+    state.disconnectedPull = null;
+  }
+
+  function startDisconnectedPull(state: Live) {
+    if (state.disconnectedPull || live !== state || activeCooldown() !== null) return;
+    state.disconnectedPull = setInterval(() => {
+      if (state.socket?.readyState !== Socket.OPEN) pull();
+    }, maxBackoff);
+  }
+
+  function clearOpenSync(state: Live) {
+    if (state.openSync) clearTimeout(state.openSync);
+    state.openSync = null;
+  }
+
+  function clearProbe(state: Live) {
+    if (state.probe) clearTimeout(state.probe);
+    state.probe = null;
+  }
+
+  function receivedHead(state: Live, head: number, space: string | undefined) {
+    if (space !== undefined) {
+      clearOpenSync(state);
+      if (space !== core.space()) {
+        liveHead = 0;
+        background();
+        return;
+      }
+      if (head === core.cursor() && !needsLocalSync()) return;
+      if (head < core.cursor()) {
+        liveHead = 0;
+        background();
+        return;
+      }
+    }
+    if (head > liveHead) liveHead = head;
+    if (head > core.cursor()) {
+      clearOpenSync(state);
+      // The server nudges the writer too, often before the HTTP response lands; defer until the in-flight sync settles.
+      if (run.kind === "idle") background();
+    }
+  }
+
+  function probeSocket(state: Live) {
     if (activeCooldown() !== null) return;
+    const socket = state.socket;
+    if (!socket || socket.readyState !== Socket.OPEN || state.probe) return;
+    try {
+      socket.send("ping");
+    } catch {
+      drop(state);
+      return;
+    }
+    state.probe = setTimeout(() => {
+      state.probe = null;
+      if (state.socket === socket) drop(state);
+    }, pongTimeout);
+  }
+
+  function connect(state: Live) {
+    if (unauthorized || activeCooldown() !== null) return;
     const url = `${options.endpoint.replace(/^http/, "ws")}/live`;
     const socket = new Socket(
       url,
@@ -352,20 +449,34 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     );
     state.socket = socket;
     socket.addEventListener("open", () => {
-      state.heard = true;
+      if (state.socket !== socket) return;
       state.backoff = firstBackoff;
-      background();
+      clearDisconnectedPull(state);
+      clearProbe(state);
+      clearOpenSync(state);
+      if (needsLocalSync()) {
+        background();
+      } else {
+        // Servers greet with `{ head, space }` right on accept; fall back to a pull for older servers.
+        state.openSync = setTimeout(() => {
+          state.openSync = null;
+          if (state.socket === socket) background();
+        }, OPEN_GREETING_GRACE_MS);
+      }
     });
     socket.addEventListener("message", (event) => {
-      state.heard = true;
+      if (state.socket !== socket) return;
+      clearProbe(state);
       if (event.data === "pong") return;
-      let head: unknown;
+      let parsed: { head?: unknown; space?: unknown };
       try {
-        head = (JSON.parse(String(event.data)) as { head?: unknown }).head;
+        parsed = JSON.parse(String(event.data)) as { head?: unknown; space?: unknown };
       } catch {
         return;
       }
-      if (typeof head === "number" && head > core.cursor()) background();
+      if (typeof parsed.head !== "number") return;
+      const space = typeof parsed.space === "string" ? parsed.space : undefined;
+      receivedHead(state, parsed.head, space);
     });
     socket.addEventListener("close", () => {
       if (state.socket === socket) drop(state);
@@ -373,12 +484,16 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function drop(state: Live) {
-    state.socket?.close();
+    clearOpenSync(state);
+    clearProbe(state);
+    const socket = state.socket;
     state.socket = null;
-    if (live !== state || activeCooldown() !== null) return;
+    socket?.close();
+    if (live !== state || unauthorized || activeCooldown() !== null) return;
+    startDisconnectedPull(state);
     state.reconnect = setTimeout(() => {
       state.reconnect = null;
-      if (activeCooldown() !== null) return;
+      if (live !== state || activeCooldown() !== null) return;
       connect(state);
       pull();
     }, state.backoff);
@@ -386,21 +501,33 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   }
 
   function wake() {
-    if (activeCooldown() !== null) return;
+    ready();
+    if (unauthorized || activeCooldown() !== null) return;
+    const hadRetry = retry !== null;
     retryBackoff = firstBackoff;
     clearRetry();
     const state = live;
-    if (state) {
-      state.backoff = firstBackoff;
-      if (state.reconnect) {
-        clearTimeout(state.reconnect);
-        state.reconnect = null;
-        connect(state);
-      } else if (!state.socket) {
-        connect(state);
-      }
+    if (!state) return;
+    state.backoff = firstBackoff;
+    if (state.reconnect) {
+      clearTimeout(state.reconnect);
+      state.reconnect = null;
+      connect(state);
+      if (hadRetry || needsLocalSync()) background();
+      return;
     }
-    background();
+    if (!state.socket) {
+      startDisconnectedPull(state);
+      connect(state);
+      if (hadRetry || needsLocalSync()) background();
+      return;
+    }
+    if (state.socket.readyState === Socket.OPEN) {
+      probeSocket(state);
+      if (hadRetry || needsLocalSync()) background();
+      return;
+    }
+    if (hadRetry || needsLocalSync()) background();
   }
 
   const visible = () => {
@@ -411,15 +538,6 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   // an open socket pull, unless a retry is already due within maxBackoff.
   function pull() {
     if (!retry && activeCooldown() === null) background();
-  }
-
-  function tick(state: Live) {
-    if (activeCooldown() !== null) return;
-    if (state.socket?.readyState !== Socket.OPEN) return pull();
-    // No message since the last ping: the connection is dead even if the socket never reported a close.
-    if (!state.heard) return drop(state);
-    state.heard = false;
-    state.socket.send("ping");
   }
 
   return {
@@ -443,25 +561,36 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       // Already running: a start after a 401, as with a new token, resumes the loop it latched.
       if (live) {
         if (paused !== null) scheduleCooldownWake(paused);
-        else background();
+        else {
+          if (!live.socket && !live.reconnect) {
+            startDisconnectedPull(live);
+            connect(live);
+          }
+          background();
+        }
         return;
       }
       const state: Live = {
         socket: null,
-        heard: true,
         backoff: firstBackoff,
         timers: [],
         reconnect: null,
+        disconnectedPull: null,
+        openSync: null,
+        probe: null,
       };
       live = state;
-      state.timers.push(
-        setInterval(() => tick(state), maxBackoff),
-        setInterval(background, options.interval ?? DEFAULT_POLL_INTERVAL_MS),
-      );
+      state.timers.push(setInterval(() => probeSocket(state), pingInterval));
+      if (options.interval !== undefined && options.interval !== null && options.interval > 0) {
+        state.timers.push(setInterval(background, options.interval));
+      }
       globalThis.addEventListener?.("online", wake);
       globalThis.document?.addEventListener("visibilitychange", visible);
       if (paused !== null) scheduleCooldownWake(paused);
-      else connect(state);
+      else {
+        startDisconnectedPull(state);
+        connect(state);
+      }
     },
     stop() {
       const state = live;
@@ -469,6 +598,9 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       live = null;
       clearRetry();
       clearCooldownTimer();
+      clearDisconnectedPull(state);
+      clearOpenSync(state);
+      clearProbe(state);
       for (const timer of state.timers) clearInterval(timer);
       if (state.reconnect) clearTimeout(state.reconnect);
       globalThis.removeEventListener?.("online", wake);
@@ -485,6 +617,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         background();
       }, DIRTY_MS);
     },
+    wake,
     resume() {
       ready();
       if (notBefore === null) return;
@@ -496,7 +629,10 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       if (!state || unauthorized) return;
       retryBackoff = firstBackoff;
       state.backoff = firstBackoff;
-      if (!state.socket && !state.reconnect) connect(state);
+      if (!state.socket && !state.reconnect) {
+        startDisconnectedPull(state);
+        connect(state);
+      }
       background();
     },
     status,
@@ -519,6 +655,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       lastError = null;
       unauthorized = false;
       notBefore = null;
+      liveHead = 0;
       clearCooldownTimer();
       snapshotRows = 0;
       touched.clear();

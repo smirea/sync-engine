@@ -40,6 +40,9 @@ export type Output<K extends Kind> = Commands[K]["output"];
 export type Call<K extends Kind = Kind> = K extends Kind
   ? { id: number; kind: K } & Input<K>
   : never;
+/** Fire-and-forget signals from a tab's page scope (which sees `document`/`window`) to its worker. */
+export type TabSignal = { kind: "wake" };
+export type FromTab = Call | TabSignal;
 export type Reply<K extends Kind = Kind> = K extends Kind
   ? | { id: number; kind: K; ok: true; result: Output<K> }
     | { id: number; kind: K; ok: false; error: Failure }
@@ -55,4 +58,5 @@ export type Bus =
   | StatusChange
   | { kind: "host" }
   | { kind: "hello" }
-  | { kind: "token"; token: string | null | undefined };
+  | { kind: "token"; token: string | null | undefined }
+  | { kind: "wake" };

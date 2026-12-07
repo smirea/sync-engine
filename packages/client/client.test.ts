@@ -54,11 +54,14 @@ function sockets() {
   class Stub extends EventTarget {
     static OPEN = 1;
     readyState = 0;
+    sent: string[] = [];
     constructor() {
       super();
       created.push(this);
     }
-    send() {}
+    send(data: string) {
+      this.sent.push(data);
+    }
     close() {
       this.readyState = 3;
     }
@@ -512,5 +515,146 @@ describe("createSyncClient", () => {
     expect(flaky.client.status().pausedUntil).toBeNull();
     await expect(flaky.client.sync()).rejects.toThrow("503");
     expect(calls).toBe(2);
+  });
+
+  test("an open socket never polls on a timer, pings at pingInterval, and drops when a ping goes unanswered", async () => {
+    jest.useFakeTimers();
+    const { fetch, space } = server();
+    let requests = 0;
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const a = peer(fetch);
+    insert(a.db, "n1", "seed");
+    await a.client.sync();
+
+    const live = sockets();
+    const b = peer(counting, { WebSocket: live.Socket, maxBackoff: 100, pingInterval: 30_000 });
+    await b.client.sync();
+    expect(requests).toBe(1);
+
+    b.client.start();
+    live.created[0]!.open();
+    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+
+    // Advance one hour while answering every 30 s ping: zero HTTP polls and pings stay on pingInterval, not maxBackoff.
+    for (let i = 0; i < 120; i++) {
+      jest.advanceTimersByTime(30_000);
+      expect(live.created[0]!.sent).toHaveLength(i + 1);
+      expect(live.created[0]!.sent.at(-1)).toBe("ping");
+      live.created[0]!.message("pong");
+    }
+    expect(requests).toBe(1);
+
+    // An unanswered ping drops the dead socket within pongTimeout and opens a replacement.
+    jest.advanceTimersByTime(30_000);
+    expect(live.created[0]!.sent).toHaveLength(121);
+    jest.advanceTimersByTime(10_000);
+    expect(live.created[0]!.readyState).toBe(3);
+    jest.advanceTimersByTime(100);
+    expect(live.created).toHaveLength(2);
+  });
+
+  test("a live greeting with the current head and space skips a pull on open, while a newer head or space pulls", async () => {
+    jest.useFakeTimers();
+    const { fetch, space } = server();
+    let requests = 0;
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const a = peer(fetch);
+    insert(a.db, "n1", "initial");
+    await a.client.sync();
+
+    const live = sockets();
+    const b = peer(counting, { WebSocket: live.Socket });
+    await b.client.sync();
+    expect(requests).toBe(1);
+
+    // Warm connect at current (head, space): greeting suppresses the fallback pull.
+    b.client.start();
+    live.created[0]!.open();
+    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    jest.advanceTimersByTime(5_000);
+    expect(requests).toBe(1);
+
+    // A different space on a later greeting forces a pull immediately.
+    const pulled = settled(b.client);
+    live.created[0]!.message(JSON.stringify({ head: space.head(), space: "other-space" }));
+    await pulled;
+    expect(requests).toBe(2);
+
+    // An older server that sends no greeting on open still falls back to a pull after 1 s.
+    live.created[0]!.dispatchEvent(new Event("close"));
+    const reconnected = settled(b.client);
+    jest.advanceTimersByTime(1_000);
+    // The reconnect attempt triggers its own fallback pull; settle it before testing the open greeting grace.
+    await reconnected;
+    const beforeOpen = requests;
+    live.created[1]!.open();
+    const graced = settled(b.client);
+    jest.advanceTimersByTime(1_000);
+    await graced;
+    expect(requests).toBe(beforeOpen + 1);
+  });
+
+  test("a head nudge heard mid-sync does not queue a redundant empty pull when the sync reaches that head", async () => {
+    const { fetch, space } = server();
+    const live = sockets();
+    let requests = 0;
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const gated = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      const response = await fetch(input, init);
+      if (requests === 1) {
+        // Simulate server broadcasting the new head over WS before the HTTP response lands on the writer.
+        live.created[0]!.message(JSON.stringify({ head: space.head() }));
+        reached.resolve();
+        await gate.promise;
+      }
+      return response;
+    }) as typeof fetch;
+
+    const a = peer(gated, { WebSocket: live.Socket });
+    a.client.start();
+    insert(a.db, "n1", "mine");
+    live.created[0]!.open();
+    await reached.promise;
+    const done = settled(a.client);
+    gate.resolve();
+    await done;
+    await Promise.resolve();
+    expect(requests).toBe(1);
+    expect(a.client.status().cursor).toBe(1);
+  });
+
+  test("wake probes an open up-to-date socket with a ping instead of firing an HTTP pull", async () => {
+    jest.useFakeTimers();
+    const { fetch, space } = server();
+    let requests = 0;
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const a = peer(fetch);
+    insert(a.db, "n1", "one");
+    await a.client.sync();
+
+    const live = sockets();
+    const b = peer(counting, { WebSocket: live.Socket, maxBackoff: 100, pingInterval: 30_000 });
+    await b.client.sync();
+    b.client.start();
+    live.created[0]!.open();
+    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    expect(requests).toBe(1);
+
+    b.client.wake();
+    expect(live.created[0]!.sent).toEqual(["ping"]);
+    live.created[0]!.message("pong");
+    jest.advanceTimersByTime(10_000);
+    expect(requests).toBe(1);
   });
 });

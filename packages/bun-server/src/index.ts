@@ -75,7 +75,10 @@ export function serve({
       return response;
     },
     websocket: {
-      open: (ws) => void ws.subscribe("live"),
+      open(ws) {
+        ws.subscribe("live");
+        ws.send(JSON.stringify({ head: space.head(), space: space.space() }));
+      },
       message(ws, message) {
         if (message === "ping") ws.send("pong");
       },
