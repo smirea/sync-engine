@@ -63,6 +63,11 @@ export type SyncClient = {
   start(): void;
   stop(): void;
   markDirty(): void;
+  /**
+   * Lifts a quota pause before its `Retry-After`, such as once the server's quota was reset, and syncs at once if the
+   * loop is running. A server still tripped answers 503 again and pauses it anew.
+   */
+  resume(): void;
   status(): SyncStatus;
   onChange(listener: (tables: ReadonlySet<string>) => void): () => void;
   /** Runs after every sync settles, failed or not. */
@@ -479,6 +484,20 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         dirty = null;
         background();
       }, DIRTY_MS);
+    },
+    resume() {
+      ready();
+      if (notBefore === null) return;
+      notBefore = null;
+      clearCooldownTimer();
+      core.setNotBefore(null);
+      announce();
+      const state = live;
+      if (!state || unauthorized) return;
+      retryBackoff = firstBackoff;
+      state.backoff = firstBackoff;
+      if (!state.socket && !state.reconnect) connect(state);
+      background();
     },
     status,
     onChange(listener) {

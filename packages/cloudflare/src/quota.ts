@@ -14,6 +14,7 @@ export const DEFAULT_ROWS_WRITTEN_LIMIT = 20_000;
 export const DEFAULT_CHECKPOINT_READS = 5_000;
 export const DEFAULT_CHECKPOINT_WRITES = 500;
 export const DEFAULT_CLOUDFLARE_COOLDOWN_MS = 60_000;
+export const DEFAULT_GATE_PROBE_MS = 60_000;
 export const QUOTA_TRIP_PATH = "/internal/quota-trip";
 export const QUOTA_TRIPPED_HEADER = "X-Quota-Tripped";
 export const QUOTA_SIGNATURE_HEADER = "X-Quota-Signature";
@@ -51,6 +52,12 @@ export type QuotaConfig = {
   cloudflareCooldownMs?: number;
   webhook?: QuotaWebhookConfig;
   tripSecret?: string;
+  /**
+   * Whether the work running now may use storage while the breaker is tripped, such as an owner's request to reset
+   * it. Its rows still count. Requests run concurrently, so an app answers from its own async context
+   * (`AsyncLocalStorage`), never from a flag it sets and clears.
+   */
+  isExempt?: () => boolean;
   now?: () => number;
   fetch?: typeof fetch;
   waitUntil?: (promise: Promise<unknown>) => void;
@@ -79,6 +86,11 @@ export type QuotaController = {
   handleQuotaTrip(request: Request): Promise<Response>;
   tripLocally(dimension: QuotaDimension, observed: number, limit: number): void;
   flush(): void;
+  /**
+   * Reopens today's budget: zeroes both counters, clears the trip, and lets a later trip today alert again. A native
+   * Cloudflare cooldown stays, since that limit is the platform's. Answers the fresh snapshot.
+   */
+  reset(): QuotaSnapshot;
 };
 
 export type QuotaGate = {
@@ -178,9 +190,19 @@ export async function signQuotaWebhook(body: string, secret: string): Promise<st
   return `sha256=${hex}`;
 }
 
-export function createQuotaGate(options?: { project?: string; now?: () => number }): QuotaGate {
+/**
+ * Stops requests at the Worker once the object answered tripped. Every `probeMs` one request goes through anyway, so
+ * an isolate learns of a reset from the object's next untripped answer. Pass `observe` only the object's responses.
+ */
+export function createQuotaGate(options?: {
+  project?: string;
+  now?: () => number;
+  probeMs?: number;
+}): QuotaGate {
   const now = options?.now ?? Date.now;
+  const probeMs = options?.probeMs ?? DEFAULT_GATE_PROBE_MS;
   let trippedDay: string | null = null;
+  let lastProbe = 0;
   let transientBlockedUntil = 0;
   return {
     check(request?: Request): Response | null {
@@ -191,7 +213,10 @@ export function createQuotaGate(options?: { project?: string; now?: () => number
       const current = now();
       const today = utcDay(current);
       if (trippedDay === today) {
-        return quotaTrippedResponse({ day: today, project: options?.project }, current);
+        if (current - lastProbe < probeMs) {
+          return quotaTrippedResponse({ day: today, project: options?.project }, current);
+        }
+        lastProbe = current;
       }
       if (current < transientBlockedUntil) {
         return quotaTrippedResponse(
@@ -210,7 +235,10 @@ export function createQuotaGate(options?: { project?: string; now?: () => number
       const current = now();
       const header = response.headers.get(QUOTA_TRIPPED_HEADER)?.trim();
       if (header === utcDay(current)) {
+        if (trippedDay !== header) lastProbe = current;
         trippedDay = header;
+      } else if (!header) {
+        trippedDay = null;
       } else if (header === "transient") {
         const retryAfter = Number(response.headers.get("retry-after")?.trim() ?? "");
         const cooldownMs =
@@ -222,7 +250,9 @@ export function createQuotaGate(options?: { project?: string; now?: () => number
       return response;
     },
     trip(day: string): void {
-      if (DAY_RE.test(day)) trippedDay = day;
+      if (!DAY_RE.test(day)) return;
+      trippedDay = day;
+      lastProbe = now();
     },
     clear(): void {
       trippedDay = null;
@@ -459,9 +489,11 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     });
   }
 
+  const exempt = () => config.isExempt?.() === true;
+
   function assertAdmitted() {
     ensureLoaded();
-    if (state.tripped) throw makeTrippedError();
+    if (state.tripped && !exempt()) throw makeTrippedError();
     if (isCloudflareBlocked()) throw makeCloudflareCooldownError();
   }
 
@@ -485,7 +517,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         persistStateBestEffort();
         notifyTripOnce();
       }
-      throw makeTrippedError();
+      if (!exempt()) throw makeTrippedError();
     }
     maybeCheckpoint();
   }
@@ -519,7 +551,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         }
         throw error;
       } finally {
-        if (!state.tripped && !isCloudflareBlocked()) sample();
+        if ((!state.tripped || exempt()) && !isCloudflareBlocked()) sample();
       }
     };
 
@@ -718,6 +750,20 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     flush() {
       ensureLoaded();
       if (txDepth === 0) persistStateBestEffort();
+    },
+    reset() {
+      ensureLoaded();
+      state = {
+        ...state,
+        rowsRead: 0,
+        rowsWritten: 0,
+        tripped: false,
+        trippedDimension: null,
+        trippedAt: null,
+        notifiedDay: null,
+      };
+      persistStateBestEffort();
+      return quota.snapshot();
     },
     async handleQuotaTrip(request: Request): Promise<Response> {
       if (!config.tripSecret) {

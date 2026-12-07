@@ -463,6 +463,45 @@ describe("createSyncClient", () => {
     expect(restarted.status().pausedUntil).toBe(Date.UTC(2026, 11, 7, 0, 0, 0));
   });
 
+  test("resume lifts a quota pause before Retry-After and across restarts", async () => {
+    const db = bunSqlite(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 6, 20, 0, 0) };
+    const { fetch: okFetch } = server();
+    let tripped = true;
+    const controlled = (async (input: RequestInfo | URL, init?: RequestInit) =>
+      tripped
+        ? new Response("tripped", {
+            status: 503,
+            headers: { "Retry-After": "3600", "X-Quota-Tripped": "2026-12-06" },
+          })
+        : okFetch(input, init)) as typeof fetch;
+    const make = () => {
+      const c = createSyncClient({
+        driver: db,
+        schema,
+        endpoint: "http://sync.test",
+        fetch: controlled,
+        WebSocket: sockets().Socket,
+        now: () => clock.now,
+        cooldownJitterMs: () => 0,
+      });
+      c.migrate();
+      cleanup.push(() => c.stop());
+      return c;
+    };
+
+    const client = make();
+    insert(db, "n1", "keep me");
+    await expect(client.sync()).rejects.toThrow(QuotaCooldownError);
+    tripped = false;
+    client.resume();
+    expect(client.status().pausedUntil).toBeNull();
+    expect((await client.sync()).acked).toBe(1);
+    client.stop();
+
+    expect(make().status().pausedUntil).toBeNull();
+  });
+
   test("an ordinary 503 without Retry-After or X-Quota-Tripped does not enter persistent cooldown", async () => {
     let calls = 0;
     const flaky = peer((async () => {

@@ -327,6 +327,79 @@ describe("meteredStorage and quota breaker", () => {
     expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
   });
 
+  test("a reset reopens a tripped meter with a fresh budget, survives eviction, and a later trip alerts again", async () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    for (let i = 0; i < 6; i++) sqlite.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
+    const clock = { now: Date.UTC(2026, 11, 6, 15, 0, 0) };
+    const webhooks: string[] = [];
+    const pending: Promise<unknown>[] = [];
+    const open = () =>
+      meteredStorage(fakeDurableStorage(sqlite), {
+        project: "reset-test",
+        limits: { rowsRead: 10 },
+        waitUntil: (p) => void pending.push(p),
+        webhook: { url: "https://t3.test/hook", secret: "s" },
+        now: () => clock.now,
+        fetch: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          webhooks.push(String(init?.body));
+          return new Response("ok");
+        }) as typeof fetch,
+      });
+    const readAll = (storage: DurableStorage) => storage.sql.exec("SELECT id FROM items").toArray();
+
+    const first = open();
+    readAll(first.storage);
+    expect(() => readAll(first.storage)).toThrow(QuotaExceededError);
+    expect(first.quota.reset()).toMatchObject({ tripped: false, rowsRead: 0, rowsWritten: 0 });
+    expect(readAll(first.storage)).toHaveLength(6);
+
+    const evicted = open();
+    expect(evicted.quota.isTripped()).toBe(false);
+    readAll(evicted.storage);
+    expect(() => readAll(evicted.storage)).toThrow(QuotaExceededError);
+    await Promise.all(pending);
+    expect(webhooks).toHaveLength(2);
+  });
+
+  test("exempt work uses storage while tripped and its rows still count", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    for (let i = 0; i < 6; i++) sqlite.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
+    let exempt = false;
+    const { storage, quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "exempt-test",
+      limits: { rowsRead: 4 },
+      isExempt: () => exempt,
+      now: () => Date.UTC(2026, 11, 6, 15, 0, 0),
+    });
+    expect(() => storage.sql.exec("SELECT id FROM items").toArray()).toThrow(QuotaExceededError);
+    const before = quota.snapshot().rowsRead;
+
+    exempt = true;
+    expect(storage.sql.exec("SELECT id FROM items").toArray()).toHaveLength(6);
+    expect(quota.snapshot()).toMatchObject({ tripped: true, rowsRead: before + 6 });
+
+    exempt = false;
+    expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
+  });
+
+  test("a tripped gate lets one probe through per interval and reopens when the object answers untripped", () => {
+    const clock = { now: Date.UTC(2026, 11, 6, 15, 0, 0) };
+    const gate = createQuotaGate({ project: "probe-test", now: () => clock.now, probeMs: 60_000 });
+    const request = () => new Request("https://app.test/api/sync");
+    gate.observe(quotaTrippedResponse({ day: "2026-12-06", project: "probe-test" }, clock.now));
+    expect(gate.check(request())?.status).toBe(503);
+
+    clock.now += 60_000;
+    expect(gate.check(request())).toBeNull();
+    expect(gate.check(request())?.status).toBe(503);
+
+    gate.observe(new Response("ok"));
+    expect(gate.check(request())).toBeNull();
+    expect(gate.check(request())).toBeNull();
+  });
+
   test("native Cloudflare free-tier SQLite quota errors use a short transient cooldown and recover automatically", async () => {
     const sqlite = new Database(":memory:");
     const base = fakeDurableStorage(sqlite);
