@@ -7,6 +7,8 @@ export type QuotaExceededInfo = {
   limit: number;
   retryAfterSeconds: number;
   project?: string;
+  /** True for upstream Cloudflare free-tier rejections that use a short probe cooldown instead of a full-day latch. */
+  transient?: boolean;
 };
 
 const QUOTA_EXCEEDED_MARKER = Symbol.for("sync-engine.quota-exceeded");
@@ -19,6 +21,7 @@ export class QuotaExceededError extends Error {
   readonly limit: number;
   readonly retryAfterSeconds: number;
   readonly project?: string;
+  readonly transient: boolean;
 
   constructor(info: QuotaExceededInfo) {
     super(
@@ -31,6 +34,7 @@ export class QuotaExceededError extends Error {
     this.limit = info.limit;
     this.retryAfterSeconds = info.retryAfterSeconds;
     this.project = info.project;
+    this.transient = info.transient === true;
   }
 }
 

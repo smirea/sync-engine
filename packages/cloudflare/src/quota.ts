@@ -13,6 +13,7 @@ export const DEFAULT_ROWS_READ_LIMIT = 250_000;
 export const DEFAULT_ROWS_WRITTEN_LIMIT = 20_000;
 export const DEFAULT_CHECKPOINT_READS = 5_000;
 export const DEFAULT_CHECKPOINT_WRITES = 500;
+export const DEFAULT_CLOUDFLARE_COOLDOWN_MS = 60_000;
 export const QUOTA_TRIP_PATH = "/internal/quota-trip";
 export const QUOTA_TRIPPED_HEADER = "X-Quota-Tripped";
 export const QUOTA_SIGNATURE_HEADER = "X-Quota-Signature";
@@ -47,6 +48,7 @@ export type QuotaConfig = {
   limits?: QuotaLimits;
   checkpointReads?: number;
   checkpointWrites?: number;
+  cloudflareCooldownMs?: number;
   webhook?: QuotaWebhookConfig;
   tripSecret?: string;
   now?: () => number;
@@ -112,11 +114,22 @@ export function secondsUntilNextUtcMidnight(ms: number): number {
 export function quotaTrippedResponse(
   input:
     | QuotaExceededError
-    | { day: string; retryAfterSeconds?: number; dimension?: QuotaDimension; project?: string },
+    | {
+        day: string;
+        retryAfterSeconds?: number;
+        dimension?: QuotaDimension;
+        project?: string;
+        transient?: boolean;
+      },
   nowMs = Date.now(),
 ): Response {
   const day = input.day;
-  const retryAfterSeconds = input.retryAfterSeconds ?? secondsUntilNextUtcMidnight(nowMs);
+  const transient = input.transient === true;
+  const retryAfterSeconds =
+    input.retryAfterSeconds ??
+    (transient
+      ? Math.ceil(DEFAULT_CLOUDFLARE_COOLDOWN_MS / 1000)
+      : secondsUntilNextUtcMidnight(nowMs));
   const dimension = input.dimension ?? "rows_read";
   return Response.json(
     {
@@ -126,13 +139,14 @@ export function quotaTrippedResponse(
       day,
       dimension,
       retryAfterSeconds,
+      ...(transient ? { transient: true } : {}),
     },
     {
       status: 503,
       headers: {
         "Cache-Control": "no-store",
         "Retry-After": String(retryAfterSeconds),
-        [QUOTA_TRIPPED_HEADER]: day,
+        [QUOTA_TRIPPED_HEADER]: transient ? "transient" : day,
       },
     },
   );
@@ -167,19 +181,44 @@ export async function signQuotaWebhook(body: string, secret: string): Promise<st
 export function createQuotaGate(options?: { project?: string; now?: () => number }): QuotaGate {
   const now = options?.now ?? Date.now;
   let trippedDay: string | null = null;
+  let transientBlockedUntil = 0;
   return {
     check(request?: Request): Response | null {
       if (request) {
         const pathname = new URL(request.url).pathname;
         if (pathname === QUOTA_TRIP_PATH || pathname === "/internal/health") return null;
       }
-      const today = utcDay(now());
-      if (trippedDay !== today) return null;
-      return quotaTrippedResponse({ day: today, project: options?.project }, now());
+      const current = now();
+      const today = utcDay(current);
+      if (trippedDay === today) {
+        return quotaTrippedResponse({ day: today, project: options?.project }, current);
+      }
+      if (current < transientBlockedUntil) {
+        return quotaTrippedResponse(
+          {
+            day: today,
+            project: options?.project,
+            retryAfterSeconds: Math.max(1, Math.ceil((transientBlockedUntil - current) / 1000)),
+            transient: true,
+          },
+          current,
+        );
+      }
+      return null;
     },
     observe(response: Response): Response {
+      const current = now();
       const header = response.headers.get(QUOTA_TRIPPED_HEADER)?.trim();
-      if (header && header === utcDay(now())) trippedDay = header;
+      if (header === utcDay(current)) {
+        trippedDay = header;
+      } else if (header === "transient") {
+        const retryAfter = Number(response.headers.get("retry-after")?.trim() ?? "");
+        const cooldownMs =
+          Number.isFinite(retryAfter) && retryAfter > 0
+            ? retryAfter * 1000
+            : DEFAULT_CLOUDFLARE_COOLDOWN_MS;
+        transientBlockedUntil = Math.max(transientBlockedUntil, current + cooldownMs);
+      }
       return response;
     },
     trip(day: string): void {
@@ -187,6 +226,7 @@ export function createQuotaGate(options?: { project?: string; now?: () => number
     },
     clear(): void {
       trippedDay = null;
+      transientBlockedUntil = 0;
     },
   };
 }
@@ -211,6 +251,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
   const rowsWrittenLimit = config.limits?.rowsWritten ?? DEFAULT_ROWS_WRITTEN_LIMIT;
   const checkpointReads = config.checkpointReads ?? DEFAULT_CHECKPOINT_READS;
   const checkpointWrites = config.checkpointWrites ?? DEFAULT_CHECKPOINT_WRITES;
+  const cloudflareCooldownMs = config.cloudflareCooldownMs ?? DEFAULT_CLOUDFLARE_COOLDOWN_MS;
   // oxlint-disable-next-line sync-engine/no-raw-do-sql -- approved metering composition root
   const rawSql = rawStorage.sql;
 
@@ -219,6 +260,9 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
   let persistedRead = 0;
   let persistedWrite = 0;
   let persistedTripped = false;
+  let cfBlockedUntil = 0;
+  let cfBlockedDimension: QuotaDimension | null = null;
+  let cfBlockedAt: number | null = null;
   let state: PersistedQuotaState = {
     day: utcDay(now()),
     rowsRead: 0,
@@ -248,53 +292,60 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     persistedTripped = false;
   }
 
+  /**
+   * Cloudflare's daily free-tier reset propagates asynchronously after 00:00 UTC, so an upstream
+   * quota rejection enters a short in-memory probe cooldown instead of latching for the whole day.
+   */
   function latchCloudflareQuota(dim: QuotaDimension) {
-    state.tripped = true;
-    state.trippedDimension = dim;
-    state.trippedAt = now();
-    // Cloudflare already rejected SQLite account-wide; skip persisting to SQLite and avoid blaming an innocent project.
-    persistedTripped = true;
-    state.notifiedDay = state.day;
+    const current = now();
+    cfBlockedAt = current;
+    cfBlockedUntil = current + cloudflareCooldownMs;
+    cfBlockedDimension = dim;
+  }
+
+  function isCloudflareBlocked(): boolean {
+    return now() < cfBlockedUntil;
   }
 
   function ensureLoaded() {
-    if (loaded) {
-      rolloverIfNeeded();
-      return;
-    }
-    const today = utcDay(now());
-    loaded = true;
+    rolloverIfNeeded();
+    if (loaded) return;
+    if (isCloudflareBlocked()) return;
+    const today = state.day;
     try {
       const row = rawSql.exec("SELECT value FROM _meta WHERE key = 'quota'").toArray()[0];
+      loaded = true;
       if (row && typeof row.value === "string") {
         const parsed = JSON.parse(row.value) as Partial<PersistedQuotaState>;
+        const keptSkippedBackup =
+          state.skippedBackupDay ??
+          (typeof parsed.skippedBackupDay === "string" ? parsed.skippedBackupDay : null);
         if (parsed.day === today) {
+          const storedRead = Number(parsed.rowsRead ?? 0);
+          const storedWrite = Number(parsed.rowsWritten ?? 0);
+          const storedTripped = Boolean(parsed.tripped);
           state = {
             day: today,
-            rowsRead: Number(parsed.rowsRead ?? 0),
-            rowsWritten: Number(parsed.rowsWritten ?? 0),
-            tripped: Boolean(parsed.tripped),
-            trippedDimension: parsed.trippedDimension ?? null,
-            trippedAt: typeof parsed.trippedAt === "number" ? parsed.trippedAt : null,
-            notifiedDay: typeof parsed.notifiedDay === "string" ? parsed.notifiedDay : null,
-            skippedBackupDay:
-              typeof parsed.skippedBackupDay === "string" ? parsed.skippedBackupDay : null,
+            rowsRead: state.rowsRead + storedRead,
+            rowsWritten: state.rowsWritten + storedWrite,
+            tripped: state.tripped || storedTripped,
+            trippedDimension: state.trippedDimension ?? parsed.trippedDimension ?? null,
+            trippedAt:
+              state.trippedAt ?? (typeof parsed.trippedAt === "number" ? parsed.trippedAt : null),
+            notifiedDay:
+              state.notifiedDay ??
+              (typeof parsed.notifiedDay === "string" ? parsed.notifiedDay : null),
+            skippedBackupDay: keptSkippedBackup,
           };
-          persistedRead = state.rowsRead;
-          persistedWrite = state.rowsWritten;
-          persistedTripped = state.tripped;
+          persistedRead = storedRead;
+          persistedWrite = storedWrite;
+          persistedTripped = storedTripped;
           return;
         }
         state = {
+          ...state,
           day: today,
-          rowsRead: 0,
-          rowsWritten: 0,
-          tripped: false,
-          trippedDimension: null,
-          trippedAt: null,
-          notifiedDay: null,
-          skippedBackupDay:
-            typeof parsed.skippedBackupDay === "string" ? parsed.skippedBackupDay : null,
+          skippedBackupDay: keptSkippedBackup,
         };
         persistedRead = 0;
         persistedWrite = 0;
@@ -306,10 +357,11 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         latchCloudflareQuota(cfDim);
         return;
       }
-      if (!isMissingMetaTableError(error)) {
-        loaded = false;
-        throw error;
+      if (isMissingMetaTableError(error)) {
+        loaded = true;
+        return;
       }
+      throw error;
     }
   }
 
@@ -392,9 +444,25 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     });
   }
 
+  function makeCloudflareCooldownError(): QuotaExceededError {
+    const dimension = cfBlockedDimension ?? "rows_read";
+    const count = dimension === "rows_written" ? state.rowsWritten : state.rowsRead;
+    const limit = dimension === "rows_written" ? rowsWrittenLimit : rowsReadLimit;
+    return new QuotaExceededError({
+      project: config.project,
+      day: state.day,
+      dimension,
+      count,
+      limit,
+      retryAfterSeconds: Math.max(1, Math.ceil((cfBlockedUntil - now()) / 1000)),
+      transient: true,
+    });
+  }
+
   function assertAdmitted() {
     ensureLoaded();
     if (state.tripped) throw makeTrippedError();
+    if (isCloudflareBlocked()) throw makeCloudflareCooldownError();
   }
 
   function record(dr: number, dw: number) {
@@ -447,11 +515,11 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         const cfDim = isCloudflareQuotaError(error);
         if (cfDim) {
           latchCloudflareQuota(cfDim);
-          throw makeTrippedError();
+          throw makeCloudflareCooldownError();
         }
         throw error;
       } finally {
-        if (!state.tripped) sample();
+        if (!state.tripped && !isCloudflareBlocked()) sample();
       }
     };
 
@@ -554,7 +622,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         const cfDim = isCloudflareQuotaError(error);
         if (cfDim) {
           latchCloudflareQuota(cfDim);
-          throw makeTrippedError();
+          throw makeCloudflareCooldownError();
         }
         throw error;
       }
@@ -595,6 +663,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
   const quota: QuotaController = {
     snapshot() {
       ensureLoaded();
+      const cfBlocked = !state.tripped && isCloudflareBlocked();
       return {
         project: config.project,
         day: state.day,
@@ -602,18 +671,25 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         rowsWritten: state.rowsWritten,
         rowsReadLimit,
         rowsWrittenLimit,
-        tripped: state.tripped,
-        trippedDimension: state.trippedDimension,
-        trippedAt: state.trippedAt,
+        tripped: state.tripped || cfBlocked,
+        trippedDimension: state.tripped
+          ? state.trippedDimension
+          : cfBlocked
+            ? cfBlockedDimension
+            : null,
+        trippedAt: state.tripped ? state.trippedAt : cfBlocked ? cfBlockedAt : null,
         skippedBackupDay: state.skippedBackupDay,
       };
     },
     isTripped() {
       ensureLoaded();
-      return state.tripped;
+      return state.tripped || isCloudflareBlocked();
     },
     assertAdmitted,
     nextResetAt() {
+      ensureLoaded();
+      if (state.tripped) return nextUtcMidnightMs(now());
+      if (isCloudflareBlocked()) return cfBlockedUntil;
       return nextUtcMidnightMs(now());
     },
     markSkippedBackup() {

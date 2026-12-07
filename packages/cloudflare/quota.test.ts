@@ -327,26 +327,34 @@ describe("meteredStorage and quota breaker", () => {
     expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
   });
 
-  test("native Cloudflare free-tier SQLite quota errors latch tripped cleanly instead of crashing", async () => {
-    const clock = { now: Date.UTC(2026, 11, 6, 23, 6, 0) };
+  test("native Cloudflare free-tier SQLite quota errors use a short transient cooldown and recover automatically", async () => {
+    const sqlite = new Database(":memory:");
+    const base = fakeDurableStorage(sqlite);
+    const clock = { now: Date.UTC(2026, 11, 7, 0, 1, 0) };
+    let cfBlocked = true;
     const webhooks: string[] = [];
-    const failingStorage = {
+
+    const flakeyStorage = {
       sql: {
         get databaseSize() {
-          return 0;
+          return base.sql.databaseSize;
         },
-        exec() {
-          throw new Error("Exceeded allowed rows read in Durable Objects free tier.");
+        exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+          if (cfBlocked) {
+            throw new Error("Exceeded allowed rows read in Durable Objects free tier.");
+          }
+          return base.sql.exec<T>(query, ...bindings);
         },
       },
       transactionSync<T>(fn: () => T) {
-        return fn();
+        return base.transactionSync(fn);
       },
     } as unknown as DurableObjectStorage;
 
-    const { storage, quota } = meteredStorage(failingStorage, {
+    const { storage, quota } = meteredStorage(flakeyStorage, {
       project: "shopalotl",
       tripSecret: "trip-secret",
+      cloudflareCooldownMs: 60_000,
       webhook: { url: "https://t3.test/hook", secret: "hmac-secret" },
       now: () => clock.now,
       fetch: (async () => {
@@ -355,25 +363,59 @@ describe("meteredStorage and quota breaker", () => {
       }) as unknown as typeof fetch,
     });
 
-    // isTripped() must latch and answer true without throwing even when SQLite refuses all reads.
+    // isTripped() answers true without throwing and does not latch for 24 hours.
     expect(quota.isTripped()).toBe(true);
-    expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
-    expect(() => storage.sql.exec("SELECT 1")).toThrow(QuotaExceededError);
-    // Innocent projects do not fire their own review webhook for an account-wide Cloudflare free-tier block.
+    expect(quota.nextResetAt()).toBe(clock.now + 60_000);
+    let caught: unknown;
+    try {
+      quota.assertAdmitted();
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(QuotaExceededError);
+    const quotaErr = caught as QuotaExceededError;
+    expect(quotaErr.transient).toBe(true);
+    expect(quotaErr.retryAfterSeconds).toBe(60);
+
+    // The Worker isolate gate caches transient responses only for Retry-After, not the full UTC day.
+    const gate = createQuotaGate({ project: "shopalotl", now: () => clock.now });
+    const res = quotaTrippedResponse(quotaErr, clock.now);
+    expect(res.status).toBe(503);
+    expect(res.headers.get(QUOTA_TRIPPED_HEADER)).toBe("transient");
+    expect(res.headers.get("Retry-After")).toBe("60");
+    gate.observe(res);
+    expect(gate.check(new Request("https://app.test/api/lists"))?.status).toBe(503);
+
+    // Innocent projects do not fire their own review webhook for an account-wide Cloudflare block.
     expect(webhooks).toEqual([]);
 
-    // /internal/quota-trip still validates auth cleanly instead of 500ing.
+    // Deferred backups recorded during transient outage survive recovery.
+    quota.markSkippedBackup();
+
+    // /internal/quota-trip still validates auth cleanly while Cloudflare blocks SQLite.
     const unauth = await quota.handleQuotaTrip(
       new Request(`https://app.test${QUOTA_TRIP_PATH}`, { method: "POST" }),
     );
     expect(unauth.status).toBe(401);
+
+    // Once Cloudflare finishes propagating its reset and the 60s cooldown expires, both gate and DO self-heal.
+    cfBlocked = false;
+    clock.now += 61_000;
+    expect(gate.check(new Request("https://app.test/api/lists"))).toBeNull();
+    expect(quota.isTripped()).toBe(false);
+    expect(storage.sql.exec("SELECT 1 AS ok").toArray()).toEqual([{ ok: 1 }]);
+    expect(quota.consumeSkippedBackup()).toBe("2026-12-07");
+
+    // An explicit /internal/quota-trip still upgrades to an authoritative full-day trip.
     const authed = await quota.handleQuotaTrip(
       new Request(`https://app.test${QUOTA_TRIP_PATH}`, {
         method: "POST",
         headers: { Authorization: "Bearer trip-secret", "Content-Type": "application/json" },
-        body: JSON.stringify({ day: "2026-12-06" }),
+        body: JSON.stringify({ day: "2026-12-07" }),
       }),
     );
     expect(authed.status).toBe(200);
+    expect(quota.isTripped()).toBe(true);
+    expect(quota.nextResetAt()).toBe(Date.UTC(2026, 11, 8, 0, 0, 0));
   });
 });
