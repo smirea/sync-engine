@@ -261,6 +261,9 @@ export function startSyncWorker(options: SyncWorkerOptions): void {
           await host.client.reset();
           host.touched.clear();
           return { id, kind: "reset", ok: true, result: null };
+        case "resume":
+          host.client.resume();
+          return { id, kind: "resume", ok: true, result: null };
         case "status":
           return {
             id,
