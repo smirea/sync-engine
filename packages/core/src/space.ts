@@ -223,7 +223,16 @@ const GREETED_SEQS = 128;
 /** How far `_meta.head` is set ahead of the head each time the head reaches it: one row written per this many seqs. */
 const HEAD_RESERVE = 64;
 type Scope = { table: Table; only?: Values };
-type Tracked = { table: string; id: string; kind: CommitChange["kind"]; values: Values; echo: Echo };
+type Tracked = {
+  table: string;
+  id: string;
+  kind: CommitChange["kind"];
+  values: Values;
+  echo: Echo;
+  /** The seq its last write took, and how many writes the transaction made to it. */
+  seq: number;
+  touches: number;
+};
 
 /** Whether the server's row now holds what the client's own copy does, given that it held the row as it was before. */
 function asSent(table: Table, sent: Write, applied: Write): boolean {
@@ -283,6 +292,8 @@ export function createSpace<C = void>(
   let txChanges = new Map<string, Tracked>();
   let txClient: string | null = null;
   let txLost = false;
+  /** Whether the app's own code ran in the transaction: a hook or a `change`, which may roll back a savepoint. */
+  let txGuest = false;
   /** Commits whose tracked changes cannot be trusted, so a reader is told only that the head moved. */
   const untracked = new WeakSet<Commit>();
 
@@ -331,20 +342,39 @@ export function createSpace<C = void>(
   };
 
   /**
-   * The head once the transaction's writes are in. It is read back from `_changes` because a savepoint the caller
-   * rolled back around a write takes that write's seq with it, and the head answered must be the one stored.
+   * The head once the transaction's writes are in. App code that ran in it may have rolled back a savepoint of its
+   * own around a write, which takes the write and its seq with it and leaves what was tracked here behind. So the
+   * seqs the transaction stored are read back: when they are not the ones tracked, nothing tracked is trusted, the
+   * head is the one stored and readers pull. A row written more than once may have lost an earlier write alone,
+   * which its seq does not show, so it is read again and goes out whole.
    */
   const settledHead = (): number => {
     const head = readHead();
     if (txDepth === 0 || txHeadSettled) return head;
     txHeadSettled = true;
-    const stored = storedHead(txHorizon);
-    if (stored !== head) {
-      txHead = stored;
+    if (!txGuest) return head;
+    const kept = new Set(
+      driver
+        .exec("SELECT seq FROM _changes WHERE seq > ?", [txHeadStart])
+        .map((row) => Number(row.seq)),
+    );
+    const intact =
+      !txLost &&
+      kept.size === txChanges.size &&
+      [...txChanges.values()].every((change) => kept.has(change.seq));
+    if (!intact) {
+      txHead = Math.max(txHeadStart!, txHorizon, ...kept);
       txChanges = new Map();
       txLost = true;
+      return txHead;
     }
-    return stored;
+    for (const change of txChanges.values()) {
+      if (change.touches < 2 || change.kind === "deleted") continue;
+      const table = tables.get(change.table)!;
+      const { id: _, ...values } = wire(table, rowOf(table, change.id)!);
+      txChanges.set(rowKey(change.table, change.id), { ...change, kind: "full", values });
+    }
+    return head;
   };
 
   function withTx<T>(fn: () => T): T {
@@ -402,6 +432,7 @@ export function createSpace<C = void>(
           txHeadDirty = false;
           txHeadSettled = true;
           txLost = false;
+          txGuest = false;
           txChanges = new Map();
           txClient = null;
         }
@@ -593,7 +624,14 @@ export function createSpace<C = void>(
         ? { kind: earlier.kind, values: { ...earlier.values, ...values } }
         : { kind, values };
     txChanges.delete(key);
-    txChanges.set(key, { table, id, ...merged, echo: Math.max(earlier?.echo ?? 0, echo) as Echo });
+    txChanges.set(key, {
+      table,
+      id,
+      ...merged,
+      echo: Math.max(earlier?.echo ?? 0, echo) as Echo,
+      seq,
+      touches: (earlier?.touches ?? 0) + 1,
+    });
   };
 
   const rowOf = (table: Table, id: string): Row | undefined =>
@@ -649,6 +687,7 @@ export function createSpace<C = void>(
     before: Row | undefined,
   ): Write | string | null {
     let outcome: Write | string | null;
+    txGuest = true;
     try {
       outcome = hooks.admit!(write, context);
     } catch (error) {
@@ -698,7 +737,10 @@ export function createSpace<C = void>(
       counted.push(outcome);
     }
 
-    if (counted.length && hooks.landed) hooks.landed(counted, context, writer);
+    if (counted.length && hooks.landed) {
+      txGuest = true;
+      hooks.landed(counted, context, writer);
+    }
     return { rejected, skipped };
   }
 
@@ -799,7 +841,7 @@ export function createSpace<C = void>(
       // A client at revision 1 whose cursor was the head holds every row as it was before this request, under its own
       // pending edits. Its own writes that applied as sent tell it nothing, and nothing else changed but what this
       // transaction did, so the rows come from the transaction and `_changes` is not read.
-      const caughtUp = rev >= 1 && !snapshotting && request.cursor === syncMeta.head;
+      const caughtUp = rev >= 1 && !snapshotting && request.cursor === syncMeta.head && !txLost;
       const quiet = (change: Tracked) =>
         change.echo === ECHO_NONE && !repairedKeys.has(rowKey(change.table, change.id));
       let page: { rows: PulledRow[]; patches?: PatchedRow[]; next: After | null };
@@ -867,10 +909,12 @@ export function createSpace<C = void>(
     return { rows, patches };
   }
 
+  const encoder = new TextEncoder();
   const nudge = (head: number) => JSON.stringify({ head } satisfies LiveMessage);
   const fits = (message: LiveMessage): string | null => {
     const text = JSON.stringify(message);
-    return text.length > liveBytes ? null : text;
+    // No text is shorter in bytes than in code units, so most messages that are too long are never encoded.
+    return text.length > liveBytes || encoder.encode(text).length > liveBytes ? null : text;
   };
   const shared = new WeakMap<Commit, string | null>();
   const whole = new WeakMap<Commit, PulledRow[]>();
@@ -982,17 +1026,15 @@ export function createSpace<C = void>(
         driver.exec("INSERT OR IGNORE INTO _meta (key, value) VALUES ('space', ?)", [
           crypto.randomUUID(),
         ]);
-        if (!driver.exec("SELECT 1 FROM _meta WHERE key = 'seq_head'").length) {
-          // A database from before the head was read from `_changes` stored it exactly, and a seq given out and
-          // rolled back may sit above every row. The row with the highest seq takes it, and is sent once more, so
-          // no cursor is ahead of the head.
-          const [stored, horizon] = [meta("head"), meta("horizon")];
-          const top = storedHead(0);
-          if (stored > Math.max(top, horizon)) {
-            if (top > 0) driver.exec("UPDATE _changes SET seq = ? WHERE seq = ?", [stored, top]);
-            else setMeta("horizon", stored);
-          }
-          driver.exec("INSERT INTO _meta (key, value) VALUES ('seq_head', 1)");
+        // A build from before the head was read from `_changes` takes `_meta.head` for the head, and may have
+        // given a reader that cursor: after a rollback to it, or where it stored a seq it gave out and rolled back.
+        // Every migrate follows a change of build, so each one moves the head up to that number: the row with the
+        // highest seq takes it, and is sent once more. No cursor is then ahead of the head.
+        const [stored, horizon] = [meta("head"), meta("horizon")];
+        const top = storedHead(0);
+        if (stored > Math.max(top, horizon)) {
+          if (top > 0) driver.exec("UPDATE _changes SET seq = ? WHERE seq = ?", [stored, top]);
+          else setMeta("horizon", stored);
         }
         options.serverMigration?.apply(driver, writer);
         driver.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('server_schema', ?)", [
@@ -1005,7 +1047,11 @@ export function createSpace<C = void>(
     live,
     sync: (request, context) => sync(request, context),
     write,
-    change: (fn) => withTx(() => fn(writer)),
+    change: (fn) =>
+      withTx(() => {
+        txGuest = true;
+        return fn(writer);
+      }),
     compact: () => withTx(() => compactNow()),
     head: readHead,
     dump: () =>

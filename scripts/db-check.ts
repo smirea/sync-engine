@@ -80,6 +80,12 @@ const HOT_QUERIES: QueryCheck[] = [
     mustInclude: [/SEARCH _changes USING COVERING INDEX _changes_seq/i],
   },
   {
+    name: "seqs a transaction with hooks stored, read back at its end",
+    sql: "SELECT seq FROM _changes WHERE seq > ?",
+    params: [10],
+    mustInclude: [/SEARCH _changes USING COVERING INDEX _changes_seq/i],
+  },
+  {
     name: "tombstone compaction max(seq)",
     sql: "SELECT max(seq + 0) AS seq FROM _changes WHERE deleted = 1 AND deleted_at < ?",
     params: [1000],

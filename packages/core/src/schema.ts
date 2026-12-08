@@ -152,7 +152,7 @@ const CHANGES_DELETED_AT_INDEX =
 const SERVER_DDL = [...SERVER_BASE_DDL, CHANGES_DELETED_AT_INDEX];
 
 /** Bump whenever server-side engine DDL or data migrations change. */
-export const ENGINE_SERVER_MIGRATION_REV = "3";
+export const ENGINE_SERVER_MIGRATION_REV = "4";
 
 export function serverSchemaFingerprint(schema: Schema, descriptor?: string): string {
   const canonical = {

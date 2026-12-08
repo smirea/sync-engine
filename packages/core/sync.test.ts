@@ -13,6 +13,7 @@ import {
   type PulledRow,
   type Row,
   type Schema,
+  type ServerWriter,
   type Space,
   type SpaceHooks,
   type SpaceOptions,
@@ -227,6 +228,25 @@ describe("two clients and one space", () => {
     a.sync();
     expect(server.dump()).toEqual({ notes: [row("n1", "remote title", { body: "local body" })] });
     expect(a.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("a row an older build skipped under a waiting edit comes back with the first push, which says no revision", () => {
+    const { server, a, b } = setup();
+    insert(a, "n1", "shared");
+    a.sync();
+    b.sync();
+    update(b, "n1", "body", "remote body");
+    b.sync();
+    // What that build left: the edit waiting, the cursor past the row it skipped, and no word of a revision.
+    update(a, "n1", "title", "local title");
+    a.db.exec("UPDATE _meta SET value = ? WHERE key = 'cursor'", [server.head()]);
+    a.db.exec("DELETE FROM _meta WHERE key = 'rev'");
+    a.client.migrate();
+    expect(a.client.request([]).rev).toBeUndefined();
+    a.sync();
+    expect(a.rows()).toEqual([row("n1", "local title", { body: "remote body" })]);
+    expect(a.rows()).toEqual(server.dump().notes!);
+    expect(a.client.request([]).rev).toBe(1);
   });
 
   test("an additive migration adds a column on both sides", () => {
@@ -1185,6 +1205,74 @@ describe("live changes", () => {
     expect(b.rows()).toEqual(server.dump().notes!);
   });
 
+  /** A space whose `landed` runs `derive` with a way to undo part of what it writes, as a hook's own savepoint does. */
+  function undoing(
+    derive: (derived: ServerWriter, undone: (fn: () => void) => void) => void,
+    admit?: SpaceHooks<void>["admit"],
+  ) {
+    let raw: SqlDriver | null = null;
+    const undone = (fn: () => void) => {
+      try {
+        raw!.transaction(() => {
+          fn();
+          throw new Error("undo");
+        });
+      } catch {}
+    };
+    const peers = live({
+      hooks: {
+        ...(admit ? { admit } : {}),
+        landed: (_writes, _context, derived) => {
+          if (raw) derive(derived, undone);
+        },
+      },
+    });
+    raw = peers.serverDb;
+    return peers;
+  }
+
+  test("a writer whose hook rolled back one derived write is sent what admit changed and the rows the hook kept", () => {
+    const { server, a } = undoing(
+      (derived, undone) => {
+        derived.put("notes", "kept", { title: "kept" });
+        undone(() => derived.put("notes", "phantom", { title: "rolled back" }));
+      },
+      (write) =>
+        write.op === "put" ? { ...write, values: { ...write.values, body: "stamped" } } : write,
+    );
+    insert(a, "n3", "three");
+    a.sync();
+    expect(a.rows()).toEqual(server.dump().notes!);
+    expect(a.rows().map((note) => note.id)).toEqual(["kept", "n1", "n2", "n3"]);
+  });
+
+  test("a derived write a hook rolled back before one it kept reaches neither the writer nor a reader", () => {
+    const { server, a, b, text } = undoing((derived, undone) => {
+      undone(() => derived.put("notes", "phantom", { title: "rolled back" }));
+      derived.put("notes", "kept", { title: "kept" });
+    });
+    insert(a, "n3", "three");
+    a.sync();
+    expect(JSON.parse(text()!)).toEqual({ head: server.head() });
+    b.pull();
+    expect(a.rows()).toEqual(server.dump().notes!);
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(server.dump().notes!.map((note) => note.id)).toEqual(["kept", "n1", "n2", "n3"]);
+  });
+
+  test("a column a hook wrote and rolled back is not sent when the hook writes that row again", () => {
+    const { server, a, b, last } = undoing((derived, undone) => {
+      undone(() => derived.patch("notes", "n1", { body: "rolled back" }));
+      derived.patch("notes", "n1", { title: "kept" });
+    });
+    insert(a, "n3", "three");
+    a.sync();
+    b.client.live(last());
+    expect(server.dump().notes![0]).toMatchObject({ id: "n1", title: "kept", body: "" });
+    expect(a.rows()).toEqual(server.dump().notes!);
+    expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
   test("a change carries only the columns whose value differs, and a write that changes nothing carries no row", () => {
     const { server, last } = live();
     const reput = () =>
@@ -1800,7 +1888,6 @@ describe("space hooks", () => {
         undefined,
       );
       // What a build from before left when a seq it gave out was rolled back: the head it stored, with no row at it.
-      driver.exec("DELETE FROM _meta WHERE key = 'seq_head'");
       driver.exec("UPDATE _meta SET value = 4 WHERE key = 'head'");
       driver.exec("UPDATE _meta SET value = 'older build' WHERE key = 'server_schema'");
       space.migrate();
@@ -1811,6 +1898,28 @@ describe("space hooks", () => {
       const behind = space.sync({ protocol: 2, client: "c2", cursor: 1, writes: [] }, undefined);
       expect(behind.snapshot).toBe(false);
       expect(behind.rows.map((row) => row.id)).toEqual(["n1"]);
+    });
+
+    test("after a build from before derived heads ran again, the head starts at the one that build gave its readers", () => {
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema);
+      space.migrate();
+      const note = (id: string) =>
+        space.write(
+          [{ table: "notes", id, op: "put", values: { owner: "ann", title: "a" } }],
+          undefined,
+        );
+      note("n1");
+      // That build answers `_meta.head` as the head, writes nothing when no one writes, and migrates on its way in.
+      const given = Number(driver.exec("SELECT value FROM _meta WHERE key = 'head'")[0]!.value);
+      expect(given).toBeGreaterThan(space.head());
+      driver.exec("UPDATE _meta SET value = 'older build' WHERE key = 'server_schema'");
+      space.migrate();
+      expect(space.head()).toBe(given);
+      expect(note("n2").head).toBe(given + 1);
+      const delta = space.sync({ protocol: 2, client: "c1", cursor: given, writes: [] }, undefined);
+      expect(delta.snapshot).toBe(false);
+      expect(delta.rows.map((row) => row.id)).toEqual(["n2"]);
     });
 
     test("expired tombstones advance horizon safely even when clocks jump backwards", () => {

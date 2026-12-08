@@ -65,8 +65,9 @@ struct SyncRequest: Codable, Sendable {
     let space: String
     var refresh: Refresh? = nil
     /// The protocol 2 revision this client speaks: it merges under pending column edits, takes patches and reads
-    /// responses that leave out what holds no news. A server older than revisions drops the field.
-    var rev = 1
+    /// responses that leave out what holds no news. A server older than revisions drops the field. Left out for the
+    /// first push of a database an older build left with edits waiting, so that push is echoed.
+    var rev: Int? = 1
 }
 
 struct RejectedWrite: Codable, Equatable, Sendable {

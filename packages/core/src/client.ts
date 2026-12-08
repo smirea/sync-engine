@@ -162,7 +162,7 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       ...(progress ? { after: progress.after } : {}),
       space: String(meta("space") ?? ""),
       ...(tables ? { refresh: tables } : {}),
-      rev: CLIENT_REV,
+      ...(meta("rev") === undefined ? {} : { rev: CLIENT_REV }),
     };
   }
 
@@ -187,6 +187,8 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
         setMeta("client", crypto.randomUUID());
         return { tables: touched, more: false };
       }
+      // The push that carried every edit an older build left waiting was answered, with its echo.
+      if (acked > 0 && meta("rev") === undefined) setMeta("rev", CLIENT_REV);
       // An answer that changes no row writes nothing but what it moves: no trigger guard, and no `seen` below.
       const writes =
         response.rows.length > 0 ||
@@ -357,10 +359,16 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
     return query.toString();
   }
 
-  const start = () =>
+  const start = () => {
     driver.exec("INSERT OR IGNORE INTO _meta (key, value) VALUES ('client', ?), ('cursor', 0)", [
       crypto.randomUUID(),
     ]);
+    // A build from before revisions skipped a pulled row whose edit was waiting in the outbox, and took the row from
+    // the echo of that edit's push. A database it left with an outbox may hold such a row, so its first push goes out
+    // without `rev` and is echoed. `rev` here is the revision every row was last pulled under.
+    if (meta("rev") === undefined && !driver.exec("SELECT 1 FROM _outbox LIMIT 1").length)
+      setMeta("rev", CLIENT_REV);
+  };
 
   return {
     migrate: () =>

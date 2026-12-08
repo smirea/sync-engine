@@ -70,7 +70,7 @@ struct SyncStore: Sendable {
         // The store's own table, which no generated statement names: an app pins the generator and this package
         // separately, so DDL the generator had to emit could be missing under a newer store.
         try db.execute(sql: "CREATE TABLE IF NOT EXISTS _seen (\"table\" TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (\"table\", id)) WITHOUT ROWID")
-        try db.execute(sql: "INSERT OR IGNORE INTO _meta (key, value) VALUES ('client', ?), ('cursor', 0)", arguments: [UUID().uuidString.lowercased()])
+        try start(db)
         let paging = try snapshot(db) != nil
         let pulling = try refresh(db)
         // Pages another engine version applied are not in `_seen`, so the last page would take their rows for rows the
@@ -129,7 +129,15 @@ struct SyncStore: Sendable {
         try db.execute(sql: "DELETE FROM _outbox")
         try db.execute(sql: "DELETE FROM _seen")
         try db.execute(sql: "DELETE FROM _meta")
+        try start(db)
+    }
+
+    /// A build from before revisions skipped a pulled row whose edit was waiting in the outbox, and took the row from
+    /// the echo of that edit's push. A database it left with an outbox may hold such a row, so its first push goes out
+    /// without `rev` and is echoed. `rev` here is the revision every row was last pulled under.
+    private func start(_ db: Database) throws {
         try db.execute(sql: "INSERT OR IGNORE INTO _meta (key, value) VALUES ('client', ?), ('cursor', 0)", arguments: [UUID().uuidString.lowercased()])
+        try db.execute(sql: "INSERT OR IGNORE INTO _meta (key, value) SELECT 'rev', 1 WHERE NOT EXISTS (SELECT 1 FROM _outbox)")
     }
 
     private func columns(of table: String, _ db: Database) throws -> Set<String> {
@@ -185,7 +193,8 @@ struct SyncStore: Sendable {
         let progress = try snapshot(db)
         return SyncRequest(
             protocol: 2, client: client, cursor: try cursor(db), writes: writes, after: progress?.after,
-            space: try meta("space", db) ?? "", refresh: progress == nil ? try refresh(db) : nil
+            space: try meta("space", db) ?? "", refresh: progress == nil ? try refresh(db) : nil,
+            rev: try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM _meta WHERE key = 'rev')") == true ? 1 : nil
         )
     }
 
@@ -316,7 +325,11 @@ struct SyncStore: Sendable {
             // first page landed before any page was read, so the snapshot itself is the verdict.
             try db.execute(sql: "INSERT OR IGNORE INTO _seen (\"table\", id) SELECT \"table\", id FROM _outbox WHERE seq <= ?", arguments: [acked])
         }
-        if acked > 0 { try db.execute(sql: "DELETE FROM _outbox WHERE seq <= ?", arguments: [acked]) }
+        if acked > 0 {
+            try db.execute(sql: "DELETE FROM _outbox WHERE seq <= ?", arguments: [acked])
+            // The push that carried every edit an older build left waiting was answered, with its echo.
+            try db.execute(sql: "INSERT OR IGNORE INTO _meta (key, value) VALUES ('rev', 1)")
+        }
         let pending = writes ? try held(db) : [:]
         for row in response.rows {
             guard let known = tables[row.table] else { continue }

@@ -309,6 +309,19 @@ import Testing
         #expect(try pool.read { try store.collect($0) }.writes == [SyncWrite(seq: 1, table: "notes", id: "n1", op: .patch, values: ["title": .string("mine")])])
     }
 
+    @Test func aDatabaseAnOlderBuildLeftWithAnEditWaitingSaysNoRevisionUntilThePushOfThatEditIsAnswered() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == 1)
+        try pool.apply(Fixture.response(head: 1, rows: [Fixture.note("n1", title: "a", body: "b", stars: 1)]), store)
+        try pool.sql("UPDATE notes SET title = 'mine' WHERE id = 'n1'")
+        try pool.sql("DELETE FROM _meta WHERE key = 'rev'")
+        try pool.write { try store.migrate($0) }
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == nil)
+        try pool.apply(Fixture.response(head: 2, acked: 1, rows: [Fixture.note("n1", title: "mine", body: "theirs", stars: 1)]), store)
+        #expect(try pool.strings("SELECT title || ':' || body FROM notes") == ["mine:theirs"])
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == 1)
+    }
+
     @Test func aPatchChangesOnlyTheColumnsItNamesAndNoColumnWithAPendingEdit() throws {
         let (pool, store) = try Fixture.migratedPool()
         try pool.apply(Fixture.response(head: 1, rows: [Fixture.note("n1", title: "a", body: "b", stars: 1), Fixture.note("n2", title: "c", stars: 1)]), store)
