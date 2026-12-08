@@ -230,6 +230,96 @@ describe("handleSync", () => {
     expect((await post(JSON.stringify({ clientId: "old", cursor: 0 }))).status).toBe(426);
   });
 
+  test("400 when a paging cursor is sent with an empty space or alongside cursor 0", async () => {
+    const first = await post(
+      JSON.stringify({ protocol: 2, client: "pager", cursor: 0, writes: [], space: "" }),
+    );
+    expect(first.status).toBe(200);
+
+    const emptySpaceAfter = await post(
+      JSON.stringify({
+        protocol: 2,
+        client: "pager",
+        cursor: 0,
+        writes: [],
+        space: "",
+        after: { table: "notes", id: "n1" },
+      }),
+    );
+    expect(emptySpaceAfter.status).toBe(400);
+
+    const emptySpaceRefreshAfter = await post(
+      JSON.stringify({
+        protocol: 2,
+        client: "pager",
+        cursor: 1,
+        writes: [],
+        space: "",
+        refresh: { tables: ["notes"], after: { table: "notes", id: "n1" } },
+      }),
+    );
+    expect(emptySpaceRefreshAfter.status).toBe(400);
+
+    const zeroCursorRefreshAfter = await post(
+      JSON.stringify({
+        protocol: 2,
+        client: "pager",
+        cursor: 0,
+        writes: [],
+        space: space.space(),
+        refresh: { tables: ["notes"], after: { table: "notes", id: "n1" } },
+      }),
+    );
+    expect(zeroCursorRefreshAfter.status).toBe(400);
+
+    const bothAfters = await post(
+      JSON.stringify({
+        protocol: 2,
+        client: "pager",
+        cursor: 1,
+        writes: [],
+        space: space.space(),
+        after: { table: "notes", id: "n1" },
+        refresh: { tables: ["notes"], after: { table: "notes", id: "n1" } },
+      }),
+    );
+    expect(bothAfters.status).toBe(400);
+  });
+
+  test("repeated paging requests with a wrong space fail with 409 instead of looping page 1, while adopting the space recovers", async () => {
+    const paged = createSpace(bunSqlite(":memory:"), schema, { pageSize: 1 });
+    paged.migrate();
+    paged.write([
+      { table: "notes", id: "a", op: "put", values: { n: 1 } },
+      { table: "notes", id: "b", op: "put", values: { n: 2 } },
+    ]);
+    const send = (payload: Record<string, unknown>) =>
+      handleSync(paged, new Request("http://x/sync", { method: "POST", body: JSON.stringify(payload) }));
+
+    const wrong = {
+      protocol: 2,
+      client: "stuck",
+      cursor: 0,
+      writes: [],
+      space: "wrong-space",
+      after: { table: "notes", id: "a" },
+    };
+    for (let i = 0; i < 3; i++) {
+      const res = await send(wrong);
+      expect(res.status).toBe(200);
+      expect((await res.json()).next).toEqual({ table: "notes", id: "a" });
+    }
+    const blocked = await send(wrong);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toMatchObject({ space: paged.space() });
+
+    const recovered = await send({ ...wrong, space: paged.space() });
+    expect(recovered.status).toBe(200);
+    const page2 = await recovered.json();
+    expect(page2.rows.map((r: PulledRow) => r.id)).toEqual(["b"]);
+    expect(page2.next).toBeNull();
+  });
+
   test("400 for a body that is not the request shape", async () => {
     expect((await post("{not json")).status).toBe(400);
     expect((await post("[1]")).status).toBe(400);

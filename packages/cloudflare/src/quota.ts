@@ -16,6 +16,7 @@ export const DEFAULT_CHECKPOINT_WRITES = 500;
 export const DEFAULT_CLOUDFLARE_COOLDOWN_MS = 60_000;
 export const DEFAULT_GATE_PROBE_MS = 60_000;
 export const QUOTA_TRIP_PATH = "/internal/quota-trip";
+export const QUOTA_RESET_PATH = "/internal/quota-reset";
 export const QUOTA_TRIPPED_HEADER = "X-Quota-Tripped";
 export const QUOTA_SIGNATURE_HEADER = "X-Quota-Signature";
 
@@ -84,6 +85,7 @@ export type QuotaController = {
   markSkippedBackup(): void;
   consumeSkippedBackup(): string | null;
   handleQuotaTrip(request: Request): Promise<Response>;
+  handleQuotaReset(request: Request): Promise<Response>;
   tripLocally(dimension: QuotaDimension, observed: number, limit: number): void;
   flush(): void;
   /**
@@ -209,7 +211,9 @@ export function createQuotaGate(options?: {
     check(request?: Request): Response | null {
       if (request) {
         const pathname = new URL(request.url).pathname;
-        if (pathname === QUOTA_TRIP_PATH || pathname === "/internal/health") return null;
+        if (pathname === QUOTA_TRIP_PATH || pathname === QUOTA_RESET_PATH || pathname === "/internal/health") {
+          return null;
+        }
       }
       const current = now();
       const today = utcDay(current);
@@ -693,6 +697,17 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     },
   }) as unknown as S;
 
+  function authorizeTripSecret(request: Request): Response | null {
+    if (!config.tripSecret) {
+      return Response.json({ ok: false, error: "quota trip secret not configured" }, { status: 503 });
+    }
+    const presented = bearerSecret(request);
+    if (!presented || !timingSafeEqual(presented, config.tripSecret)) {
+      return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+    }
+    return null;
+  }
+
   const quota: QuotaController = {
     snapshot() {
       ensureLoaded();
@@ -769,13 +784,8 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       return quota.snapshot();
     },
     async handleQuotaTrip(request: Request): Promise<Response> {
-      if (!config.tripSecret) {
-        return Response.json({ ok: false, error: "quota trip secret not configured" }, { status: 503 });
-      }
-      const presented = bearerSecret(request);
-      if (!presented || !timingSafeEqual(presented, config.tripSecret)) {
-        return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-      }
+      const denied = authorizeTripSecret(request);
+      if (denied) return denied;
       let body: unknown;
       try {
         body = await request.json();
@@ -820,6 +830,12 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         }
       }
       return Response.json({ ok: true, project: config.project, day: currentDay, alreadyTripped });
+    },
+    async handleQuotaReset(request: Request): Promise<Response> {
+      const denied = authorizeTripSecret(request);
+      if (denied) return denied;
+      const snapshot = quota.reset();
+      return Response.json({ ok: true, ...snapshot });
     },
   };
 

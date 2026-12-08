@@ -12,6 +12,7 @@ import { durableDriver, type DurableStorage } from "./src/driver.ts";
 import {
   createQuotaGate,
   meteredStorage,
+  QUOTA_RESET_PATH,
   QUOTA_SIGNATURE_HEADER,
   QUOTA_TRIP_PATH,
   QUOTA_TRIPPED_HEADER,
@@ -491,5 +492,64 @@ describe("meteredStorage and quota breaker", () => {
     expect(authed.status).toBe(200);
     expect(quota.isTripped()).toBe(true);
     expect(quota.nextResetAt()).toBe(Date.UTC(2026, 11, 8, 0, 0, 0));
+  });
+
+  test("handleQuotaReset authenticates with tripSecret, clears a tripped meter, and createQuotaGate lets it pass while tripped", async () => {
+    const sqlite = new Database(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 8, 19, 0, 0) };
+    const noSecret = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "a-better-me",
+      now: () => clock.now,
+    });
+    const unconfigured = await noSecret.quota.handleQuotaReset(
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, { method: "POST" }),
+    );
+    expect(unconfigured.status).toBe(503);
+
+    const { quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "a-better-me",
+      tripSecret: "secret-123",
+      now: () => clock.now,
+    });
+    quota.tripLocally("rows_read", 250_000, 250_000);
+    expect(quota.isTripped()).toBe(true);
+
+    const gate = createQuotaGate({ project: "a-better-me", now: () => clock.now });
+    gate.trip("2026-12-08");
+    expect(gate.check(new Request("https://app.test/api/sync"))?.status).toBe(503);
+    expect(gate.check(new Request(`https://app.test${QUOTA_RESET_PATH}`))).toBeNull();
+
+    const unauth = await quota.handleQuotaReset(
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong" },
+      }),
+    );
+    expect(unauth.status).toBe(401);
+    expect(quota.isTripped()).toBe(true);
+
+    const reset = await quota.handleQuotaReset(
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+    );
+    expect(reset.status).toBe(200);
+    expect(await reset.json()).toMatchObject({
+      ok: true,
+      project: "a-better-me",
+      day: "2026-12-08",
+      rowsRead: 0,
+      rowsWritten: 0,
+      tripped: false,
+    });
+    expect(quota.isTripped()).toBe(false);
+
+    const reloaded = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "a-better-me",
+      tripSecret: "secret-123",
+      now: () => clock.now,
+    });
+    expect(reloaded.quota.isTripped()).toBe(false);
   });
 });

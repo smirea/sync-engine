@@ -16,6 +16,7 @@ import {
 import { durableDriver, type DurableStorage } from "./driver.ts";
 import {
   meteredStorage,
+  QUOTA_RESET_PATH,
   QUOTA_TRIP_PATH,
   quotaTrippedResponse,
   type QuotaConfig,
@@ -83,6 +84,9 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
     const { pathname } = new URL(request.url);
     if (request.method === "POST" && pathname === QUOTA_TRIP_PATH && this.quota) {
       return this.quota.handleQuotaTrip(request);
+    }
+    if (request.method === "POST" && pathname === QUOTA_RESET_PATH && this.quota) {
+      return this.quota.handleQuotaReset(request);
     }
     try {
       this.quota?.assertAdmitted();

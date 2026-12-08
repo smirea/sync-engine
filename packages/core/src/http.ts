@@ -27,23 +27,41 @@ const body = {
   cursor: z.int().nonnegative(),
   writes: z.array(WriteSchema),
 };
-export const SyncRequestSchema = z.discriminatedUnion("protocol", [
-  z.object({ protocol: z.literal(1), ...body }),
-  z.object({
-    protocol: z.literal(2),
-    ...body,
-    after: AfterSchema.optional(),
-    space: z.string().optional(),
-    refresh: z
-      .object({
-        tables: z.array(z.string()),
-        after: AfterSchema.optional(),
-        columns: z.record(z.string(), ValuesSchema).optional(),
-      })
-      .optional(),
-    rev: z.int().nonnegative().optional(),
-  }),
-]);
+export const SyncRequestSchema = z
+  .discriminatedUnion("protocol", [
+    z.object({ protocol: z.literal(1), ...body }),
+    z.object({
+      protocol: z.literal(2),
+      ...body,
+      after: AfterSchema.optional(),
+      space: z.string().optional(),
+      refresh: z
+        .object({
+          tables: z.array(z.string()),
+          after: AfterSchema.optional(),
+          columns: z.record(z.string(), ValuesSchema).optional(),
+        })
+        .optional(),
+      rev: z.int().nonnegative().optional(),
+    }),
+  ])
+  .superRefine((req, ctx) => {
+    if (req.protocol !== 2) return;
+    if (req.space === "" && (req.after !== undefined || req.refresh?.after !== undefined)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["space"],
+        message: "after requires the space id returned by the first page",
+      });
+    }
+    if (req.refresh?.after !== undefined && (req.cursor === 0 || req.after !== undefined)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["refresh", "after"],
+        message: "refresh.after cannot be sent with cursor 0 or after",
+      });
+    }
+  });
 
 /** A push of this many bytes or more goes up gzipped: below it the gzip frame costs about what it saves. */
 export const GZIP_MIN_BYTES = 1024;
@@ -83,6 +101,10 @@ export async function requestText(request: Request, limit = MAX_INFLATED_BYTES):
   return text + decoder.decode();
 }
 
+const MAX_FOREIGN_AFTER = 3;
+const MAX_TRACKED_FOREIGN = 64;
+const foreignAfter = new WeakMap<object, Map<string, { count: number; serverSpace: string }>>();
+
 /** `context` reaches the space's hooks; an app without hooks passes nothing. */
 export async function handleSync<C = void>(
   space: Space<C>,
@@ -108,7 +130,46 @@ export async function handleSync<C = void>(
   if (!parsed.success)
     return Response.json({ error: z.prettifyError(parsed.error) }, { status: 400 });
   const typed: SyncRequest = parsed.data;
+  const foreignSpace =
+    typed.protocol === 2 &&
+    (typed.after !== undefined || typed.refresh?.after !== undefined) &&
+    typed.space !== undefined
+      ? typed.space
+      : null;
+  const foreignKey = foreignSpace !== null ? `${typed.client}\u0000${foreignSpace}` : null;
+  const tracked = foreignAfter.get(space);
+  if (foreignKey && tracked) {
+    const entry = tracked.get(foreignKey);
+    if (entry && entry.count >= MAX_FOREIGN_AFTER && foreignSpace !== entry.serverSpace) {
+      return Response.json(
+        {
+          error: "repeated paging request with wrong space; adopt response.space",
+          space: entry.serverSpace,
+        },
+        { status: 409 },
+      );
+    }
+  }
   const response = space.sync(typed, context[0] as C);
+  if (typed.protocol === 2) {
+    if (foreignKey && response.space !== undefined && foreignSpace !== response.space) {
+      let map = tracked;
+      if (!map) {
+        map = new Map();
+        foreignAfter.set(space, map);
+      }
+      const prev = map.get(foreignKey);
+      if (!prev && map.size >= MAX_TRACKED_FOREIGN) {
+        map.delete(map.keys().next().value!);
+      }
+      map.set(foreignKey, { count: (prev?.count ?? 0) + 1, serverSpace: response.space });
+    } else if (tracked) {
+      const prefix = `${typed.client}\u0000`;
+      for (const key of tracked.keys()) {
+        if (key.startsWith(prefix)) tracked.delete(key);
+      }
+    }
+  }
   return Response.json(
     typed.protocol === 2 && (typed.rev ?? 0) >= 1 ? terse(response, typed.space, typed.rev) : response,
   );
