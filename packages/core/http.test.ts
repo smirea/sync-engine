@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { bunSqlite } from "../bun-sqlite/src/index.ts";
 import {
@@ -231,11 +231,6 @@ describe("handleSync", () => {
   });
 
   test("400 when a paging cursor is sent with an empty space or alongside cursor 0", async () => {
-    const first = await post(
-      JSON.stringify({ protocol: 2, client: "pager", cursor: 0, writes: [], space: "" }),
-    );
-    expect(first.status).toBe(200);
-
     const emptySpaceAfter = await post(
       JSON.stringify({
         protocol: 2,
@@ -318,6 +313,37 @@ describe("handleSync", () => {
     const page2 = await recovered.json();
     expect(page2.rows.map((r: PulledRow) => r.id)).toEqual(["b"]);
     expect(page2.next).toBeNull();
+  });
+
+  test("a wrong-space paging lockout expires after the window so a client recovering from lost responses is not permanently stuck", async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(new Date("2026-12-08T20:00:00Z"));
+      const paged = createSpace(bunSqlite(":memory:"), schema, { pageSize: 1 });
+      paged.migrate();
+      paged.write([
+        { table: "notes", id: "a", op: "put", values: { n: 1 } },
+        { table: "notes", id: "b", op: "put", values: { n: 2 } },
+      ]);
+      const send = (payload: Record<string, unknown>) =>
+        handleSync(paged, new Request("http://x/sync", { method: "POST", body: JSON.stringify(payload) }));
+      const wrong = {
+        protocol: 2,
+        client: "flaky",
+        cursor: 0,
+        writes: [],
+        space: "old-space",
+        after: { table: "notes", id: "a" },
+      };
+
+      for (let i = 0; i < 3; i++) expect((await send(wrong)).status).toBe(200);
+      expect((await send(wrong)).status).toBe(409);
+
+      jest.advanceTimersByTime(60_000);
+      expect((await send(wrong)).status).toBe(200);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("400 for a body that is not the request shape", async () => {

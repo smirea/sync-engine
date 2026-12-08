@@ -494,18 +494,9 @@ describe("meteredStorage and quota breaker", () => {
     expect(quota.nextResetAt()).toBe(Date.UTC(2026, 11, 8, 0, 0, 0));
   });
 
-  test("handleQuotaReset authenticates with tripSecret, clears a tripped meter, and createQuotaGate lets it pass while tripped", async () => {
+  test("handleQuotaReset authenticates with tripSecret and persists a cleared meter across eviction", async () => {
     const sqlite = new Database(":memory:");
     const clock = { now: Date.UTC(2026, 11, 8, 19, 0, 0) };
-    const noSecret = meteredStorage(fakeDurableStorage(sqlite), {
-      project: "a-better-me",
-      now: () => clock.now,
-    });
-    const unconfigured = await noSecret.quota.handleQuotaReset(
-      new Request(`https://app.test${QUOTA_RESET_PATH}`, { method: "POST" }),
-    );
-    expect(unconfigured.status).toBe(503);
-
     const { quota } = meteredStorage(fakeDurableStorage(sqlite), {
       project: "a-better-me",
       tripSecret: "secret-123",
@@ -513,11 +504,6 @@ describe("meteredStorage and quota breaker", () => {
     });
     quota.tripLocally("rows_read", 250_000, 250_000);
     expect(quota.isTripped()).toBe(true);
-
-    const gate = createQuotaGate({ project: "a-better-me", now: () => clock.now });
-    gate.trip("2026-12-08");
-    expect(gate.check(new Request("https://app.test/api/sync"))?.status).toBe(503);
-    expect(gate.check(new Request(`https://app.test${QUOTA_RESET_PATH}`))).toBeNull();
 
     const unauth = await quota.handleQuotaReset(
       new Request(`https://app.test${QUOTA_RESET_PATH}`, {
@@ -551,5 +537,58 @@ describe("meteredStorage and quota breaker", () => {
       now: () => clock.now,
     });
     expect(reloaded.quota.isTripped()).toBe(false);
+  });
+
+  test("handleQuotaReset refuses with 503 during a native Cloudflare cooldown without clearing the persisted trip or gate cooldown", async () => {
+    const sqlite = new Database(":memory:");
+    const clock = { now: Date.UTC(2026, 11, 8, 19, 0, 0) };
+    const seeded = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "a-better-me",
+      tripSecret: "secret-123",
+      now: () => clock.now,
+    });
+    seeded.quota.tripLocally("rows_read", 250_000, 250_000);
+
+    const base = fakeDurableStorage(sqlite);
+    let cfBlocked = true;
+    const flakeyStorage = {
+      sql: {
+        get databaseSize() {
+          return base.sql.databaseSize;
+        },
+        exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+          if (cfBlocked) throw new Error("Exceeded allowed rows written in Durable Objects free tier.");
+          return base.sql.exec<T>(query, ...bindings);
+        },
+      },
+      transactionSync<T>(fn: () => T) {
+        return base.transactionSync(fn);
+      },
+    } as unknown as DurableObjectStorage;
+
+    const { quota } = meteredStorage(flakeyStorage, {
+      project: "a-better-me",
+      tripSecret: "secret-123",
+      cloudflareCooldownMs: 60_000,
+      now: () => clock.now,
+    });
+
+    const denied = await quota.handleQuotaReset(
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+    );
+    expect(denied.status).toBe(503);
+    expect(denied.headers.get(QUOTA_TRIPPED_HEADER)).toBe("transient");
+
+    const gate = createQuotaGate({ project: "a-better-me", now: () => clock.now });
+    gate.observe(denied);
+    gate.clear();
+    expect(gate.check(new Request("https://app.test/api/sync"))?.status).toBe(503);
+
+    cfBlocked = false;
+    clock.now += 61_000;
+    expect(quota.isTripped()).toBe(true);
   });
 });

@@ -261,7 +261,6 @@ export function createQuotaGate(options?: {
     },
     clear(): void {
       trippedDay = null;
-      transientBlockedUntil = 0;
     },
   };
 }
@@ -269,6 +268,24 @@ export function createQuotaGate(options?: {
 function bearerSecret(request: Request): string | null {
   const match = /^Bearer\s+(\S+)$/i.exec(request.headers.get("authorization") ?? "");
   return match ? match[1]! : null;
+}
+
+/**
+ * Checks the `Authorization: Bearer` header against the configured quota control secret, returning a 503 or 401
+ * denial response when unauthorized and null when admitted. Safe to run in the stateless Worker before waking the DO.
+ */
+export function authorizeQuotaControl(
+  request: Request,
+  tripSecret: string | null | undefined,
+): Response | null {
+  if (!tripSecret) {
+    return Response.json({ ok: false, error: "quota trip secret not configured" }, { status: 503 });
+  }
+  const presented = bearerSecret(request);
+  if (!presented || !timingSafeEqual(presented, tripSecret)) {
+    return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  }
+  return null;
 }
 
 /**
@@ -400,13 +417,17 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     }
   }
 
+  function writePersistedState(next: PersistedQuotaState) {
+    rawSql.exec("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID");
+    rawSql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('quota', ?)", JSON.stringify(next));
+    persistedRead = next.rowsRead;
+    persistedWrite = next.rowsWritten;
+    persistedTripped = next.tripped;
+  }
+
   function persistStateBestEffort() {
     try {
-      rawSql.exec("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID");
-      rawSql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('quota', ?)", JSON.stringify(state));
-      persistedRead = state.rowsRead;
-      persistedWrite = state.rowsWritten;
-      persistedTripped = state.tripped;
+      writePersistedState(state);
     } catch {
       // If Cloudflare already blocked SQLite writes, in-memory latching and webhook delivery still hold.
     }
@@ -697,17 +718,6 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     },
   }) as unknown as S;
 
-  function authorizeTripSecret(request: Request): Response | null {
-    if (!config.tripSecret) {
-      return Response.json({ ok: false, error: "quota trip secret not configured" }, { status: 503 });
-    }
-    const presented = bearerSecret(request);
-    if (!presented || !timingSafeEqual(presented, config.tripSecret)) {
-      return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
-    }
-    return null;
-  }
-
   const quota: QuotaController = {
     snapshot() {
       ensureLoaded();
@@ -771,7 +781,8 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       // A rollback would undo the persisted reset while memory kept it, and the trip would return after eviction.
       if (txDepth > 0) throw new Error("quota.reset() must run outside a transaction");
       ensureLoaded();
-      state = {
+      if (isCloudflareBlocked()) throw makeCloudflareCooldownError();
+      const next: PersistedQuotaState = {
         ...state,
         rowsRead: 0,
         rowsWritten: 0,
@@ -780,11 +791,21 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         trippedAt: null,
         notifiedDay: null,
       };
-      persistStateBestEffort();
+      try {
+        writePersistedState(next);
+      } catch (error) {
+        const cfDim = isCloudflareQuotaError(error);
+        if (cfDim) {
+          latchCloudflareQuota(cfDim);
+          throw makeCloudflareCooldownError();
+        }
+        throw error;
+      }
+      state = next;
       return quota.snapshot();
     },
     async handleQuotaTrip(request: Request): Promise<Response> {
-      const denied = authorizeTripSecret(request);
+      const denied = authorizeQuotaControl(request, config.tripSecret);
       if (denied) return denied;
       let body: unknown;
       try {
@@ -832,10 +853,21 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       return Response.json({ ok: true, project: config.project, day: currentDay, alreadyTripped });
     },
     async handleQuotaReset(request: Request): Promise<Response> {
-      const denied = authorizeTripSecret(request);
+      const denied = authorizeQuotaControl(request, config.tripSecret);
       if (denied) return denied;
-      const snapshot = quota.reset();
-      return Response.json({ ok: true, ...snapshot });
+      try {
+        const snapshot = quota.reset();
+        return Response.json({ ok: true, ...snapshot });
+      } catch (error) {
+        if (error instanceof QuotaExceededError) return quotaTrippedResponse(error, now());
+        return Response.json(
+          {
+            ok: false,
+            error: error instanceof Error ? error.message : "failed to persist quota reset",
+          },
+          { status: 503 },
+        );
+      }
     },
   };
 

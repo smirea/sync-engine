@@ -1,6 +1,7 @@
 export { durableDriver, type DurableStorage } from "./driver.ts";
 export { SpaceObject, type SpaceObjectOptions } from "./object.ts";
 export {
+  authorizeQuotaControl,
   createQuotaGate,
   DEFAULT_CHECKPOINT_READS,
   DEFAULT_CHECKPOINT_WRITES,

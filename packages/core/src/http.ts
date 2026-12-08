@@ -102,8 +102,12 @@ export async function requestText(request: Request, limit = MAX_INFLATED_BYTES):
 }
 
 const MAX_FOREIGN_AFTER = 3;
+const FOREIGN_AFTER_WINDOW_MS = 60_000;
 const MAX_TRACKED_FOREIGN = 64;
-const foreignAfter = new WeakMap<object, Map<string, { count: number; serverSpace: string }>>();
+const foreignAfter = new WeakMap<
+  object,
+  Map<string, { count: number; windowStart: number; serverSpace: string }>
+>();
 
 /** `context` reaches the space's hooks; an app without hooks passes nothing. */
 export async function handleSync<C = void>(
@@ -137,17 +141,24 @@ export async function handleSync<C = void>(
       ? typed.space
       : null;
   const foreignKey = foreignSpace !== null ? `${typed.client}\u0000${foreignSpace}` : null;
+  const nowMs = Date.now();
   const tracked = foreignAfter.get(space);
   if (foreignKey && tracked) {
     const entry = tracked.get(foreignKey);
-    if (entry && entry.count >= MAX_FOREIGN_AFTER && foreignSpace !== entry.serverSpace) {
-      return Response.json(
-        {
-          error: "repeated paging request with wrong space; adopt response.space",
-          space: entry.serverSpace,
-        },
-        { status: 409 },
-      );
+    if (entry) {
+      if (nowMs - entry.windowStart >= FOREIGN_AFTER_WINDOW_MS) {
+        tracked.delete(foreignKey);
+      } else if (entry.count >= MAX_FOREIGN_AFTER && foreignSpace !== entry.serverSpace) {
+        tracked.delete(foreignKey);
+        tracked.set(foreignKey, entry);
+        return Response.json(
+          {
+            error: "repeated paging request with wrong space; adopt response.space",
+            space: entry.serverSpace,
+          },
+          { status: 409 },
+        );
+      }
     }
   }
   const response = space.sync(typed, context[0] as C);
@@ -159,10 +170,14 @@ export async function handleSync<C = void>(
         foreignAfter.set(space, map);
       }
       const prev = map.get(foreignKey);
-      if (!prev && map.size >= MAX_TRACKED_FOREIGN) {
-        map.delete(map.keys().next().value!);
-      }
-      map.set(foreignKey, { count: (prev?.count ?? 0) + 1, serverSpace: response.space });
+      const active = prev && nowMs - prev.windowStart < FOREIGN_AFTER_WINDOW_MS ? prev : undefined;
+      if (prev) map.delete(foreignKey);
+      else if (map.size >= MAX_TRACKED_FOREIGN) map.delete(map.keys().next().value!);
+      map.set(foreignKey, {
+        count: (active?.count ?? 0) + 1,
+        windowStart: active?.windowStart ?? nowMs,
+        serverSpace: response.space,
+      });
     } else if (tracked) {
       const prefix = `${typed.client}\u0000`;
       for (const key of tracked.keys()) {
