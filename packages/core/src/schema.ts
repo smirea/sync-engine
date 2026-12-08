@@ -206,17 +206,20 @@ export const clientStatements = (schema: Schema): string[] => [
   ...schema.ddl.client,
 ];
 
+/** A table a migration created (`added` null) or gave columns, which every row it held now has at their default. */
+export type Grown = { table: string; added: Column[] | null };
+
 /**
  * Adds what the database lacks and answers the tables it created or gave a column, which hold rows stored before
  * that shape existed. Runs in the caller's transaction, so a crash cannot leave the shape grown and its cursor kept.
  */
-export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "client"): string[] {
-  const grown: string[] = [];
+export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "client"): Grown[] {
+  const grown: Grown[] = [];
   for (const [index, table] of schema.tables.entries()) {
     const present = new Set(driver.exec(`PRAGMA table_info(${table.name})`).map((row) => row.name));
     if (present.size === 0) {
       driver.exec(schema.ddl.app[index]!);
-      grown.push(table.name);
+      grown.push({ table: table.name, added: null });
       continue;
     }
     const missing = table.columns.filter((column) => !present.has(column.name));
@@ -228,7 +231,7 @@ export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "cli
       }
       driver.exec(`ALTER TABLE ${table.name} ADD COLUMN ${columnDdl(column)}`);
     }
-    if (missing.length) grown.push(table.name);
+    if (missing.length) grown.push({ table: table.name, added: missing });
   }
   if (side === "server") {
     for (const sql of SERVER_BASE_DDL) driver.exec(sql);

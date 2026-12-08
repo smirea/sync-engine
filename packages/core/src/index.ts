@@ -16,6 +16,8 @@ export {
 export {
   createSpace,
   SERVER_CLIENT,
+  type Commit,
+  type CommitChange,
   type ServerMigration,
   type ServerWrite,
   type ServerWriter,
@@ -25,4 +27,13 @@ export {
   type View,
 } from "./space.ts";
 export { createClient, type Applied, type Client, type SnapshotProgress } from "./client.ts";
-export { bearerToken, handleSync, LIVE_PROTOCOL, SyncRequestSchema, withBearer } from "./http.ts";
+export {
+  bearerToken,
+  fromTerse,
+  handleSync,
+  LIVE_PROTOCOL,
+  liveReader,
+  SyncRequestSchema,
+  terse,
+  withBearer,
+} from "./http.ts";

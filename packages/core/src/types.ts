@@ -19,7 +19,11 @@ export type Write =
 /** The last row of a snapshot page, by schema table order then id; the next page starts after it. */
 export type After = { table: string; id: string };
 /** The tables a client pulls whole again after its schema grew them, and where the next page of them starts. */
-export type Refresh = { tables: string[]; after?: After };
+/**
+ * `columns` names, for a table that only gained columns, those columns with the value the client's migration gave
+ * every row it held. The server then answers only the rows that hold another value, as patches, and not the table.
+ */
+export type Refresh = { tables: string[]; after?: After; columns?: Record<string, Values> };
 export type SyncRequest =
   | { protocol: 1; client: string; cursor: number; writes: Write[] }
   | {
@@ -32,11 +36,19 @@ export type SyncRequest =
       space?: string;
       /** Left out by clients older than refresh, and ignored when the cursor gets a full snapshot anyway. */
       refresh?: Refresh;
+      /**
+       * The protocol 2 revision the client speaks, left out by clients older than revisions. At 1 the client merges a
+       * pulled row under its pending column edits and takes `patches`, so the server may leave out rows the client
+       * already holds and send only the columns that changed.
+       */
+      rev?: number;
     };
 export type Rejected = { seq: number; table: string; id: string; reason: string };
 export type PulledRow =
   | { table: string; id: string; deleted: 0; values: Values }
   | { table: string; id: string; deleted: 1 };
+/** Columns of a row the reader already holds: only these changed. Sent only to a reader at revision 1 or later. */
+export type PatchedRow = { table: string; id: string; values: Values };
 export type SyncResponse = {
   head: number;
   acked: number;
@@ -49,6 +61,30 @@ export type SyncResponse = {
   space?: string;
   /** Only on the answer to a refresh: the tables this snapshot holds, which are the requested ones the server has. */
   tables?: string[];
+  /** Revision 1 only, and left out when empty. */
+  patches?: PatchedRow[];
+};
+
+/**
+ * What a live socket carries. `head` alone is a nudge to pull. With `from`, `rows` and `patches` are every change
+ * between the two heads, so a reader whose cursor is `from` applies them and makes no request.
+ */
+export type LiveMessage = {
+  head: number;
+  space?: string;
+  from?: number;
+  rows?: PulledRow[];
+  patches?: PatchedRow[];
+};
+
+/** What a client said when it opened its live socket, read from the URL's query by `liveReader`. */
+export type LiveReader = {
+  rev: number;
+  /** The client's id, so the socket of the client that wrote a change is not sent it again. */
+  client: string | null;
+  /** Set with `space` by a client that has nothing to push, so the greeting can bring the changes it missed. */
+  cursor: number | null;
+  space: string | null;
 };
 
 export type StorageClass = "TEXT" | "INTEGER" | "REAL";

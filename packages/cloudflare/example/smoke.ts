@@ -55,6 +55,7 @@ try {
       resolve(performance.now());
     });
   });
+  const beforeWrite = b.requests();
   a.db.exec("INSERT INTO todos (id, title) VALUES ('t1', 'from a')");
   const started = performance.now();
   a.client.markDirty();
@@ -68,13 +69,13 @@ try {
     JSON.stringify(b.rows()) === JSON.stringify(expected),
     `b holds ${JSON.stringify(b.rows())}`,
   );
-  assert(
-    a.client.status().pending === 0,
-    `a cleared its outbox, pending ${a.client.status().pending}`,
-  );
+  // The row reaches b over its socket before a's own response lands, so a's ack is waited for, not assumed.
+  await until(() => a.client.status().pending === 0, "a cleared its outbox");
+  assert(b.requests() === beforeWrite, `b pulled ${b.requests() - beforeWrite} times for a's row`);
   console.log(
     `write-to-other-client latency: ${(finished - started).toFixed(1)} ms (markDirty on a, 100 ms throttle included, to onChange on b)`,
   );
+  console.log("b took the row from its live socket, with no request of its own");
   console.log("a rows:", JSON.stringify(a.rows()));
   console.log("b rows:", JSON.stringify(b.rows()));
   b.client.stop();
@@ -125,14 +126,24 @@ async function stop() {
 
 function peer() {
   const db = bunSqlite(":memory:");
+  let requests = 0;
   const client = createSyncClient({
     driver: db,
     schema,
     endpoint: `http://${server}`,
     token: "dev",
+    fetch: ((input, init) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch,
   });
   client.migrate();
-  return { db, client, rows: () => db.exec("SELECT id, title, done FROM todos ORDER BY id") };
+  return {
+    db,
+    client,
+    requests: () => requests,
+    rows: () => db.exec("SELECT id, title, done FROM todos ORDER BY id"),
+  };
 }
 
 async function until(check: () => boolean, what: string) {

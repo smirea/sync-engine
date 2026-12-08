@@ -1,7 +1,8 @@
 import { migrate } from "./schema.ts";
-import { rowKey, upsert } from "./sql.ts";
+import { rowKey, update, upsert } from "./sql.ts";
 import type {
   After,
+  LiveMessage,
   Refresh,
   Schema,
   SqlDriver,
@@ -26,6 +27,13 @@ export type Client = {
   /** The next request: the cursor and space, plus the page of a snapshot in progress or the tables to refresh. */
   request(writes: Write[]): Extract<SyncRequest, { protocol: 2 }>;
   apply(response: SyncResponse, acked: number): Applied;
+  /**
+   * Applies the changes a live socket carried when they start at this client's cursor, and answers the tables they
+   * changed. Answers null, having written nothing, when they do not fit, so the caller pulls instead.
+   */
+  live(message: LiveMessage): Set<string> | null;
+  /** The query of the `/live` URL: the revision and client id, and the cursor when there is nothing to push. */
+  liveQuery(): string;
   cursor(): number;
   /** The space the cursor came from, `''` before the first response that names one. */
   space(): string;
@@ -59,6 +67,18 @@ const SEEN_DDL =
 const SEEN_FOR = `(SELECT group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh'))`;
 
 type Group = { table: string; id: string; seq: number; ops: string[]; cols: Set<string> };
+
+/** The protocol 2 revision this client speaks: it merges under pending column edits and takes patches. */
+export const CLIENT_REV = 1;
+
+/** A patch arrived for a row this client should hold and does not, so what it holds is not what the sender assumed. */
+class Stale extends Error {}
+
+/**
+ * The local edits of one row still to be pushed. An insert or a delete holds the whole row back; column edits hold
+ * back only their columns, so the server's other columns land now instead of with the echo of the next push.
+ */
+type Held = { whole: boolean; cols: Set<string> };
 
 export function createClient(driver: SqlDriver, schema: Schema): Client {
   const tables = new Map(schema.tables.map((table) => [table.name, table]));
@@ -142,10 +162,23 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       ...(progress ? { after: progress.after } : {}),
       space: String(meta("space") ?? ""),
       ...(tables ? { refresh: tables } : {}),
+      rev: CLIENT_REV,
     };
   }
 
-  function apply(response: SyncResponse, acked: number): Applied {
+  function held(): Map<string, Held> {
+    const pending = new Map<string, Held>();
+    for (const row of driver.exec('SELECT "table", id, op, col FROM _outbox')) {
+      const key = rowKey(String(row.table), String(row.id));
+      const entry = pending.get(key) ?? { whole: false, cols: new Set() };
+      if (row.op === "update" && row.col !== null) entry.cols.add(String(row.col));
+      else entry.whole = true;
+      pending.set(key, entry);
+    }
+    return pending;
+  }
+
+  function apply(response: SyncResponse, acked: number, strict = false): Applied {
     return driver.transaction(() => {
       const touched = new Set<string>();
       if (acked > 0 && response.acked > acked) {
@@ -154,7 +187,12 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
         setMeta("client", crypto.randomUUID());
         return { tables: touched, more: false };
       }
-      setMeta("applying", 1);
+      // An answer that changes no row writes nothing but what it moves: no trigger guard, and no `seen` below.
+      const writes =
+        response.rows.length > 0 ||
+        (response.patches?.length ?? 0) > 0 ||
+        (response.snapshot && !response.next);
+      if (writes) setMeta("applying", 1);
       // The server answers another space's cursor with a full snapshot from its first page, so pages fetched before
       // and a refresh under way belong to the old space.
       const moved = response.space !== undefined && response.space !== String(meta("space") ?? "");
@@ -180,15 +218,13 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
           [acked],
         );
       }
-      driver.exec("DELETE FROM _outbox WHERE seq <= ?", [acked]);
-      const pending = new Set(
-        driver
-          .exec('SELECT "table", id FROM _outbox')
-          .map((row) => rowKey(String(row.table), String(row.id))),
-      );
+      if (acked > 0) driver.exec("DELETE FROM _outbox WHERE seq <= ?", [acked]);
+      const pending = writes ? held() : new Map<string, Held>();
       for (const pulled of response.rows) {
         const table = tables.get(pulled.table);
-        if (!table || pending.has(rowKey(pulled.table, pulled.id))) continue;
+        const mine = pending.get(rowKey(pulled.table, pulled.id));
+        // A tombstone waits behind any pending edit: the push of that edit answers with it.
+        if (!table || mine?.whole || (mine && pulled.deleted)) continue;
         if (pulled.deleted) {
           if (
             driver.exec(`DELETE FROM ${table.name} WHERE id = ? RETURNING 1`, [pulled.id]).length
@@ -197,20 +233,40 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
           }
           continue;
         }
-        const columns = table.columns.filter((c) => c.name !== "id");
+        const columns = table.columns.filter((c) => c.name !== "id" && !mine?.cols.has(c.name));
         const values = Object.fromEntries(
           columns.map((c) => {
             const value = pulled.values[c.name];
             return [c.name, value === undefined ? (c.default ?? null) : value];
           }),
         );
-        if (upsert(driver, table.name, pulled.id, values)) touched.add(table.name);
+        const wrote = mine
+          ? update(driver, table.name, pulled.id, values)
+          : upsert(driver, table.name, pulled.id, values);
+        if (wrote) touched.add(table.name);
         if (response.snapshot) {
           driver.exec('INSERT OR IGNORE INTO _seen ("table", id) VALUES (?, ?)', [
             table.name,
             pulled.id,
           ]);
         }
+      }
+      for (const patch of response.patches ?? []) {
+        const table = tables.get(patch.table);
+        const mine = pending.get(rowKey(patch.table, patch.id));
+        if (!table || mine?.whole) continue;
+        const values = Object.fromEntries(
+          table.columns
+            .filter((c) => c.name !== "id" && c.name in patch.values && !mine?.cols.has(c.name))
+            .map((c) => [c.name, patch.values[c.name]!]),
+        );
+        if (update(driver, table.name, patch.id, values)) touched.add(table.name);
+        else if (
+          strict &&
+          !mine &&
+          !driver.exec(`SELECT 1 FROM ${table.name} WHERE id = ?`, [patch.id]).length
+        )
+          throw new Stale();
       }
       if (response.snapshot && !response.next) {
         // The snapshot is whole: what it did not hold is gone from the server. Rows are never emptied first, so a
@@ -230,9 +286,11 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       let more: boolean;
       if (scoped) {
         // The cursor stays: the delta from it follows the last page and brings what changed while paging.
-        const pulling = refreshing?.tables ?? response.tables!;
         if (response.next)
-          setMeta("refresh", JSON.stringify({ tables: pulling, after: response.next }));
+          setMeta(
+            "refresh",
+            JSON.stringify({ ...(refreshing ?? { tables: response.tables! }), after: response.next }),
+          );
         else dropMeta("refresh");
         more = true;
       } else if (response.next) {
@@ -247,14 +305,55 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
         more = true;
       } else {
         // The first page's head: rows that changed while later pages were fetched come with the next delta.
-        setMeta("cursor", progress?.head ?? response.head);
-        dropMeta("after", "snapshot_head");
+        const cursor = progress?.head ?? response.head;
+        if (cursor !== Number(meta("cursor"))) setMeta("cursor", cursor);
+        if (progress) dropMeta("after", "snapshot_head");
         more = false;
       }
-      driver.exec(`INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', ${SEEN_FOR})`);
-      setMeta("applying", 0);
+      // `seen` is read only while a snapshot or a refresh is in progress, so a plain delta leaves it alone.
+      if (response.snapshot || moved || progress || refreshing)
+        driver.exec(`INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', ${SEEN_FOR})`);
+      if (writes) setMeta("applying", 0);
       return { tables: touched, more };
     });
+  }
+
+  function live(message: LiveMessage): Set<string> | null {
+    if (message.from === undefined || message.from !== Number(meta("cursor"))) return null;
+    // A client that never synced holds no space, so no cursor of its own to compare `from` with.
+    const space = String(meta("space") ?? "");
+    if (!space || (message.space !== undefined && message.space !== space)) return null;
+    if (snapshot() || refresh()) return null;
+    try {
+      return apply(
+        {
+          head: message.head,
+          acked: 0,
+          rejected: [],
+          snapshot: false,
+          rows: message.rows ?? [],
+          patches: message.patches,
+        },
+        0,
+        true,
+      ).tables;
+    } catch (error) {
+      if (error instanceof Stale) return null;
+      throw error;
+    }
+  }
+
+  function liveQuery(): string {
+    const query = new URLSearchParams({ rev: String(CLIENT_REV), client: String(meta("client")) });
+    const cursor = Number(meta("cursor"));
+    const space = String(meta("space") ?? "");
+    const pushing = driver.exec("SELECT 1 FROM _outbox LIMIT 1").length > 0;
+    // With something to push the client syncs anyway, and that response brings what it missed.
+    if (cursor > 0 && space && !pushing && !snapshot() && !refresh()) {
+      query.set("cursor", String(cursor));
+      query.set("space", space);
+    }
+    return query.toString();
   }
 
   const start = () =>
@@ -277,7 +376,10 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
           driver.exec(
             `SELECT (SELECT value FROM _meta WHERE key = 'seen') IS ${SEEN_FOR} AS same`,
           )[0]!.same === 0;
-        if (untracked && pulling) setMeta("refresh", JSON.stringify({ tables: pulling.tables }));
+        if (untracked && pulling) {
+          const { after: _, ...restarted } = pulling;
+          setMeta("refresh", JSON.stringify(restarted));
+        }
         if (!grown.length && !(untracked && paging)) return;
         // Rows pulled before a table or a column existed were stored without it, and a delta resends a row only
         // when it changes, so the grown tables are pulled whole again. A cursor that gets a full snapshot anyway,
@@ -286,9 +388,27 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
           setMeta("cursor", 0);
           dropMeta("after", "snapshot_head", "refresh");
         } else {
+          // A table that only gained columns needs those columns alone, and only where a row holds another value
+          // than the default every local row just got. A created table, and one already waiting whole, come whole.
+          const pending = refresh();
+          const wanted = new Map<string, Values | null>();
+          for (const name of pending?.tables ?? []) wanted.set(name, pending!.columns?.[name] ?? null);
+          for (const { table, added } of grown) {
+            const earlier = wanted.get(table);
+            wanted.set(
+              table,
+              added === null || earlier === null
+                ? null
+                : { ...earlier, ...Object.fromEntries(added.map((c) => [c.name, c.default ?? null])) },
+            );
+          }
+          const columns = Object.fromEntries([...wanted].filter(([, only]) => only !== null));
           setMeta(
             "refresh",
-            JSON.stringify({ tables: [...new Set([...(refresh()?.tables ?? []), ...grown])] }),
+            JSON.stringify({
+              tables: [...wanted.keys()],
+              ...(Object.keys(columns).length ? { columns } : {}),
+            }),
           );
         }
       }),
@@ -305,6 +425,8 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
     collect,
     request,
     apply,
+    live,
+    liveQuery,
     cursor: () => Number(meta("cursor")),
     space: () => String(meta("space") ?? ""),
     snapshot,

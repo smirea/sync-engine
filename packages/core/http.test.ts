@@ -1,7 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { bunSqlite } from "../bun-sqlite/src/index.ts";
-import { bearerToken, createSpace, defineSchema, handleSync, withBearer } from "./src/index.ts";
+import {
+  bearerToken,
+  createSpace,
+  defineSchema,
+  fromTerse,
+  handleSync,
+  withBearer,
+} from "./src/index.ts";
 
 const schema = defineSchema({
   tables: {
@@ -33,6 +40,27 @@ describe("handleSync", () => {
       rejected: [],
       snapshot: true,
       rows: [{ table: "notes", id: "n1", deleted: 0, values: { id: "n1", n: 2 } }],
+    });
+  });
+
+  test("a revision 1 client is sent only what holds news, which reads back as the whole response", async () => {
+    const request = {
+      protocol: 2,
+      client: "terse",
+      cursor: space.head(),
+      writes: [{ seq: 1, table: "notes", id: "n2", op: "put", values: { n: 1 } }],
+      space: space.space(),
+      rev: 1,
+    };
+    const body = await (await post(JSON.stringify(request))).json();
+    expect(body).toEqual({ head: space.head(), acked: 1, rejected: [] });
+    expect(fromTerse(body)).toEqual({
+      head: space.head(),
+      acked: 1,
+      rejected: [],
+      snapshot: false,
+      rows: [],
+      next: null,
     });
   });
 

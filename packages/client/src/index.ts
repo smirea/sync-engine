@@ -1,6 +1,8 @@
 import {
   createClient,
+  fromTerse,
   LIVE_PROTOCOL,
+  type LiveMessage,
   QuotaCooldownError,
   type Rejected,
   type Schema,
@@ -113,6 +115,8 @@ const DEFAULT_PING_INTERVAL_MS = 30_000;
 const PONG_TIMEOUT_MS = 10_000;
 const OPEN_GREETING_GRACE_MS = 1_000;
 const DIRTY_MS = 100;
+/** Live changes that arrived during a sync wait for it; past this many the client pulls instead. */
+const DEFERRED_KEPT = 32;
 const DAY_MS = 86_400_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
@@ -164,6 +168,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
   let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
   let live: Live | null = null;
   let liveHead = 0;
+  let deferred: LiveMessage[] = [];
   let snapshotRows = 0;
   // Tables changed by committed pages of a run that then failed; the next run that succeeds reports them.
   const touched = new Set<string>();
@@ -252,7 +257,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     const cooldownUntil = parseCooldownUntil(reply, now(), jitter());
     if (cooldownUntil !== null) throw new QuotaCooldownError(cooldownUntil, now());
     if (!reply.ok) throw new Error(`sync failed with ${reply.status}: ${await reply.text()}`);
-    return (await reply.json()) as SyncResponse;
+    return fromTerse((await reply.json()) as Partial<SyncResponse>);
   }
 
   async function once(): Promise<SyncResponse> {
@@ -310,6 +315,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         touched.clear();
         for (const listener of listeners) listener(tables);
       }
+      // Changes that arrived over the socket while this sync ran often start where it ended.
+      for (const message of deferred.splice(0)) applyLive(message);
       if (live && liveHead > core.cursor() && !unauthorized && activeCooldown() === null) {
         background();
       }
@@ -330,9 +337,31 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       }
       throw error;
     } finally {
+      deferred = [];
       settle();
       announce();
     }
+  }
+
+  /** Applies changes the socket carried when they start at the cursor. Answers false when a pull has to bring them. */
+  function applyLive(message: LiveMessage): boolean {
+    const tables = core.live(message);
+    if (!tables) return false;
+    if (message.head > liveHead) liveHead = message.head;
+    if (tables.size) for (const listener of listeners) listener(tables);
+    announce();
+    return true;
+  }
+
+  function received(state: Live, message: LiveMessage) {
+    if (message.space !== undefined) clearOpenSync(state);
+    if (message.from !== undefined) {
+      if (run.kind !== "idle") {
+        if (deferred.length < DEFERRED_KEPT) deferred.push(message);
+        else deferred = [];
+      } else if (applyLive(message)) return;
+    }
+    receivedHead(state, message.head, message.space);
   }
 
   function clearRetry() {
@@ -442,7 +471,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
   function connect(state: Live) {
     if (unauthorized || activeCooldown() !== null) return;
-    const url = `${options.endpoint.replace(/^http/, "ws")}/live`;
+    const url = `${options.endpoint.replace(/^http/, "ws")}/live?${core.liveQuery()}`;
     const socket = new Socket(
       url,
       options.token ? [LIVE_PROTOCOL, `bearer.${options.token}`] : [LIVE_PROTOCOL],
@@ -468,15 +497,20 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       if (state.socket !== socket) return;
       clearProbe(state);
       if (event.data === "pong") return;
-      let parsed: { head?: unknown; space?: unknown };
+      let parsed: Partial<LiveMessage>;
       try {
-        parsed = JSON.parse(String(event.data)) as { head?: unknown; space?: unknown };
+        parsed = JSON.parse(String(event.data)) as Partial<LiveMessage>;
       } catch {
         return;
       }
       if (typeof parsed.head !== "number") return;
-      const space = typeof parsed.space === "string" ? parsed.space : undefined;
-      receivedHead(state, parsed.head, space);
+      received(state, {
+        head: parsed.head,
+        space: typeof parsed.space === "string" ? parsed.space : undefined,
+        from: typeof parsed.from === "number" ? parsed.from : undefined,
+        rows: Array.isArray(parsed.rows) ? parsed.rows : undefined,
+        patches: Array.isArray(parsed.patches) ? parsed.patches : undefined,
+      });
     });
     socket.addEventListener("close", () => {
       if (state.socket === socket) drop(state);
@@ -656,6 +690,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       unauthorized = false;
       notBefore = null;
       liveHead = 0;
+      deferred = [];
       clearCooldownTimer();
       snapshotRows = 0;
       touched.clear();

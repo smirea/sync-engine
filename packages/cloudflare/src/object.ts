@@ -1,11 +1,13 @@
 import "./cloudflare-workers.d.ts";
-import type { DurableObjectState } from "@cloudflare/workers-types";
+import type { DurableObjectState, WebSocket } from "@cloudflare/workers-types";
 import { DurableObject } from "cloudflare:workers";
 import {
   createSpace,
   handleSync as syncOverHttp,
   isQuotaExceededError,
   LIVE_PROTOCOL,
+  liveReader,
+  type LiveReader,
   type Schema,
   type Space,
   type SpaceOptions,
@@ -46,12 +48,17 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
     }
     // oxlint-disable-next-line sync-engine/no-unmetered-driver -- storage is metered above when quota is configured
     this.driver = durableDriver(this.storage);
-    const userOnHead = options?.onHead;
+    const userOnCommit = options?.onCommit;
     this.space = createSpace(this.driver, schema, {
       ...options,
-      onHead: (head) => {
-        this.broadcast(JSON.stringify({ head }));
-        userOnHead?.(head);
+      onCommit: (commit) => {
+        for (const socket of this.ctx.getWebSockets()) {
+          // What the socket's client said when it connected, which outlives hibernation with the socket.
+          const reader = (socket.deserializeAttachment() ?? { rev: 0, client: null }) as Reader;
+          const message = this.space.live(commit, reader);
+          if (message !== null) this.send(socket, message);
+        }
+        userOnCommit?.(commit);
       },
     });
     ctx.blockConcurrencyWhile(async () => {
@@ -88,8 +95,10 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
           return new Response("expected a WebSocket", { status: 426 });
         }
         const { 0: client, 1: server } = new WebSocketPair();
+        const reader = liveReader(request.url);
         this.ctx.acceptWebSocket(server);
-        server.send(JSON.stringify({ head: this.space.head(), space: this.space.space() }));
+        server.serializeAttachment({ rev: reader.rev, client: reader.client } satisfies Reader);
+        server.send(this.space.greet(reader));
         const offered = request.headers
           .get("sec-websocket-protocol")
           ?.split(",")
@@ -108,12 +117,16 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
   }
 
   protected broadcast(message: string) {
-    for (const socket of this.ctx.getWebSockets()) {
-      try {
-        socket.send(message);
-      } catch {
-        // a socket mid-close throws on send, and it has no one left to nudge
-      }
+    for (const socket of this.ctx.getWebSockets()) this.send(socket, message);
+  }
+
+  private send(socket: WebSocket, message: string) {
+    try {
+      socket.send(message);
+    } catch {
+      // a socket mid-close throws on send, and it has no one left to tell
     }
   }
 }
+
+type Reader = Pick<LiveReader, "rev" | "client">;

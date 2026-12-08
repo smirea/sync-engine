@@ -2,11 +2,14 @@ import {
   createSpace,
   handleSync,
   LIVE_PROTOCOL,
+  liveReader,
+  type LiveReader,
   type Schema,
   type SpaceOptions,
   type SqlDriver,
   withBearer,
 } from "../../core/src/index.ts";
+import type { ServerWebSocket } from "bun";
 import { bunSqlite } from "../../bun-sqlite/src/index.ts";
 
 export type ServeOptions = (
@@ -34,17 +37,20 @@ export function serve({
   space: spaceOptions,
   ...storage
 }: ServeOptions) {
-  let publishHead: ((head: number) => void) | null = null;
-  const userOnHead = spaceOptions?.onHead;
+  const sockets = new Set<ServerWebSocket<LiveReader>>();
+  const userOnCommit = spaceOptions?.onCommit;
   const space = createSpace(storage.driver ?? bunSqlite(storage.file!), schema, {
     ...spaceOptions,
-    onHead: (head) => {
-      publishHead?.(head);
-      userOnHead?.(head);
+    onCommit: (commit) => {
+      for (const socket of sockets) {
+        const message = space.live(commit, socket.data);
+        if (message !== null) socket.send(message);
+      }
+      userOnCommit?.(commit);
     },
   });
   space.migrate();
-  const server = Bun.serve({
+  const server = Bun.serve<LiveReader>({
     port,
     hostname,
     async fetch(request, server) {
@@ -67,7 +73,7 @@ export function serve({
           ?.split(",")
           .some((p) => p.trim() === LIVE_PROTOCOL);
         const headers = offered ? { "Sec-WebSocket-Protocol": LIVE_PROTOCOL } : undefined;
-        if (server.upgrade(request, { headers, data: undefined })) return undefined;
+        if (server.upgrade(request, { headers, data: liveReader(request.url) })) return undefined;
         return new Response("expected a WebSocket upgrade", { status: 400 });
       }
       const response = await handleSync(space, normalized);
@@ -76,14 +82,16 @@ export function serve({
     },
     websocket: {
       open(ws) {
-        ws.subscribe("live");
-        ws.send(JSON.stringify({ head: space.head(), space: space.space() }));
+        sockets.add(ws);
+        ws.send(space.greet(ws.data));
       },
       message(ws, message) {
         if (message === "ping") ws.send("pong");
       },
+      close(ws) {
+        sockets.delete(ws);
+      },
     },
   });
-  publishHead = (head) => server.publish("live", JSON.stringify({ head }));
   return server;
 }

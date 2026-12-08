@@ -8,6 +8,8 @@ import {
   defineSchema,
   QuotaExceededError,
   type Client,
+  type Commit,
+  type LiveMessage,
   type PulledRow,
   type Row,
   type Schema,
@@ -19,13 +21,14 @@ import {
   type Write,
 } from "./src/index.ts";
 
-const notes = sqliteTable("notes", {
+const notesColumns = {
   id: text("id").primaryKey(),
   title: text("title").notNull(),
   body: text("body").notNull().default(""),
   done: integer("done", { mode: "boolean" }).notNull().default(false),
   tags: text("tags", { mode: "json" }).notNull().default([]),
-});
+};
+const notes = sqliteTable("notes", notesColumns);
 const schema = defineSchema({
   tables: { notes },
   values: { notes: { tags: z.array(z.string()) } },
@@ -82,6 +85,11 @@ const row = (id: string, title: string, rest: Record<string, string | number> = 
   tags: "[]",
   ...rest,
 });
+/** A row's values as a revision 1 client is sent them: the id rides beside them, not in them. */
+const sent = (title: string, rest: Record<string, string | number> = {}) => {
+  const { id: _, ...values } = row("", title, rest);
+  return values;
+};
 
 describe("two clients and one space", () => {
   test("converge after each syncs twice", () => {
@@ -160,9 +168,7 @@ describe("two clients and one space", () => {
     expect(response.rejected).toEqual([
       { seq: 2, table: "notes", id: "n1", reason: expect.any(String) },
     ]);
-    expect(response.rows).toEqual([
-      { table: "notes", id: "n1", deleted: 0, values: row("n1", "tagged") },
-    ]);
+    expect(response.rows).toEqual([{ table: "notes", id: "n1", deleted: 0, values: sent("tagged") }]);
     expect(a.rows()).toEqual([row("n1", "tagged")]);
     expect(a.client.pending()).toBe(0);
   });
@@ -201,15 +207,13 @@ describe("two clients and one space", () => {
     a.sync();
     const response = b.sync();
     expect(response.snapshot).toBe(true);
-    expect(response.rows).toEqual([
-      { table: "notes", id: "n1", deleted: 0, values: row("n1", "one") },
-    ]);
+    expect(response.rows).toEqual([{ table: "notes", id: "n1", deleted: 0, values: sent("one") }]);
     expect(b.rows()).toEqual([row("n1", "one")]);
     expect(b.client.pending()).toBe(0);
     expect(b.client.cursor()).toBe(3);
   });
 
-  test("a pending local edit survives a pull and the next sync pushes it", () => {
+  test("a pending column edit survives a pull that lands the row's other columns, and the next sync pushes it", () => {
     const { server, a, b } = setup();
     insert(a, "n1", "shared");
     a.sync();
@@ -218,7 +222,7 @@ describe("two clients and one space", () => {
     b.sync();
     update(a, "n1", "body", "local body");
     a.pull();
-    expect(a.rows()).toEqual([row("n1", "shared", { body: "local body" })]);
+    expect(a.rows()).toEqual([row("n1", "remote title", { body: "local body" })]);
     expect(a.client.pending()).toBe(1);
     a.sync();
     expect(server.dump()).toEqual({ notes: [row("n1", "remote title", { body: "local body" })] });
@@ -546,8 +550,8 @@ describe("protocol 2", () => {
       rejected: [],
       snapshot: true,
       rows: [
-        { table: "notes", id: "n2", deleted: 0, values: row("n2", "two") },
-        { table: "notes", id: "n3", deleted: 0, values: row("n3", "three") },
+        { table: "notes", id: "n2", deleted: 0, values: sent("two") },
+        { table: "notes", id: "n3", deleted: 0, values: sent("three") },
       ],
       next: null,
     });
@@ -837,6 +841,8 @@ describe("refresh", () => {
     },
   });
   const keys = (response: SyncResponse) => response.rows.map((r) => `${r.table}/${r.id}`);
+  /** What `b` asks for: `items` whole, and of `labels` the column it added where a row holds a value. */
+  const asked = { tables: ["labels", "items"], columns: { labels: { color: null } } };
 
   /**
    * `b` synced under the schema before `labels` gained `color` and `items` existed, pulled past the values `a` set in
@@ -870,11 +876,11 @@ describe("refresh", () => {
     return { server, a: { ...old.a, client: a }, b: { db: old.b.db, client: b, local } };
   }
 
-  test("a client whose schema grew pulls the grown tables whole, across a restart, then the rest as a delta", () => {
-    const { server, a, b } = grown({ pageSize: 2 });
+  test("a client whose schema grew pulls the tables it created whole and of the others the added columns that hold a value, across a restart, then the rest as a delta", () => {
+    const { server, a, b } = grown({ pageSize: 1 });
     const cursor = b.client.cursor();
     expect(cursor).toBeGreaterThan(0);
-    expect(b.client.refresh()).toEqual({ tables: ["labels", "items"] });
+    expect(b.client.refresh()).toEqual(asked);
     update(a, "n2", "title", "edited after b last pulled");
     syncPages(server, a.client);
 
@@ -888,24 +894,27 @@ describe("refresh", () => {
         asked: request.refresh ?? null,
         tables: response.tables ?? null,
         rows: keys(response),
+        patches: response.patches ?? [],
         more,
       })),
     ).toEqual([
       {
         cursor,
-        asked: { tables: ["labels", "items"] },
-        tables: ["labels", "items"],
-        rows: ["labels/l1", "labels/l2"],
+        asked,
+        tables: ["items"],
+        rows: [],
+        patches: [{ table: "labels", id: "l1", values: { color: "red" } }],
         more: true,
       },
       {
         cursor,
-        asked: { tables: ["labels", "items"], after: { table: "labels", id: "l2" } },
-        tables: ["labels", "items"],
-        rows: ["labels/l3", "items/i1"],
+        asked: { ...asked, after: { table: "labels", id: "l1" } },
+        tables: ["items"],
+        rows: ["items/i1"],
+        patches: [],
         more: true,
       },
-      { cursor, asked: null, tables: null, rows: ["notes/n2"], more: false },
+      { cursor, asked: null, tables: null, rows: ["notes/n2"], patches: [], more: false },
     ]);
     expect(b.local()).toEqual(server.dump());
     expect(restarted.cursor()).toBe(server.head());
@@ -930,15 +939,15 @@ describe("refresh", () => {
   });
 
   test("a refresh whose cursor another engine version moved starts its pages over", () => {
-    const { server, b } = grown({ pageSize: 2 });
+    const { server, b } = grown({ pageSize: 1 });
     step(server, b.client);
-    expect(b.client.refresh()).toMatchObject({ after: { table: "labels", id: "l2" } });
+    expect(b.client.refresh()).toMatchObject({ after: { table: "labels", id: "l1" } });
     // A build from before refresh ignores `_meta.refresh` and pulls a delta, which moves the cursor.
     b.db.exec("UPDATE _meta SET value = value + 1 WHERE key = 'cursor'");
 
     const updated = createClient(b.db, after);
     updated.migrate();
-    expect(updated.refresh()).toEqual({ tables: ["labels", "items"] });
+    expect(updated.refresh()).toEqual(asked);
   });
 
   test("a refresh holds only the named tables the server has", () => {
@@ -963,22 +972,22 @@ describe("refresh", () => {
   test("a cursor that needs a full snapshot gets it from the first page, whatever refresh it asks for", () => {
     let clock = 1000;
     const { server, a, b } = grown({
-      pageSize: 2,
+      pageSize: 1,
       now: () => clock,
       retention: 100,
       compactEvery: 10,
     });
-    expect(step(server, b.client).response.tables).toEqual(["labels", "items"]);
+    expect(step(server, b.client).response.tables).toEqual(["items"]);
     a.db.exec("DELETE FROM notes WHERE id = 'n1'");
     syncPages(server, a.client);
     clock = 1200;
     server.compact();
 
     const page = step(server, b.client);
-    expect(page.request).toMatchObject({ refresh: { after: { table: "labels", id: "l2" } } });
+    expect(page.request).toMatchObject({ refresh: { after: { table: "labels", id: "l1" } } });
     expect({ tables: page.response.tables, rows: keys(page.response) }).toEqual({
       tables: undefined,
-      rows: ["notes/n2", "notes/n3"],
+      rows: ["notes/n2"],
     });
     expect(b.client.refresh()).toBeNull();
     syncPages(server, b.client, { writes: [], acked: 0 });
@@ -1012,6 +1021,204 @@ describe("refresh", () => {
     expect(b.local().labels!.map((r) => r.id)).toEqual(["l2"]);
     expect(b.local().notes!.map((r) => r.id)).toEqual(["n1", "n2", "n3"]);
     expect(b.client.cursor()).toBe(cursor);
+  });
+});
+
+describe("a client at the head", () => {
+  /** `a` and `b` both hold n1 and stand at the head. */
+  function caughtUp(options: SpaceOptions = {}) {
+    const peers = setup(schema, options);
+    insert(peers.b, "n1", "one");
+    peers.b.sync();
+    peers.a.pull();
+    return peers;
+  }
+  const carried = (response: SyncResponse) => ({
+    rows: response.rows,
+    patches: response.patches ?? [],
+  });
+
+  test("is sent no row for a write of its own that applied as sent", () => {
+    const { server, a } = caughtUp();
+    insert(a, "n2", "two");
+    const put = a.sync();
+    update(a, "n2", "title", "edited");
+    const patched = a.sync();
+    a.db.exec("DELETE FROM notes WHERE id = 'n2'");
+    const gone = a.sync();
+    expect([put, patched, gone].map(carried)).toEqual(
+      Array.from({ length: 3 }, () => ({ rows: [], patches: [] })),
+    );
+    expect(a.client.cursor()).toBe(server.head());
+    expect(a.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("that fell behind is sent every row changed since its cursor, its own write among them", () => {
+    const { a, b } = caughtUp();
+    insert(b, "n2", "theirs");
+    b.sync();
+    insert(a, "n3", "mine");
+    expect(a.sync().rows.map((row) => row.id)).toEqual(["n2", "n3"]);
+  });
+
+  test("is sent the whole row for a write the server's admit changed", () => {
+    const { server, a } = caughtUp({
+      hooks: {
+        admit: (write) =>
+          write.op === "put" ? { ...write, values: { ...write.values, body: "stamped" } } : write,
+      },
+    });
+    insert(a, "n2", "two");
+    expect(carried(a.sync())).toEqual({
+      rows: [{ table: "notes", id: "n2", deleted: 0, values: sent("two", { body: "stamped" }) }],
+      patches: [],
+    });
+    expect(a.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("is sent the server's row for a write that named a column the server lacks", () => {
+    const { server, a } = caughtUp();
+    const wider = defineSchema({
+      tables: { notes: sqliteTable("notes", { ...notesColumns, mood: text("mood") }) },
+    });
+    const ahead = createClient(a.db, wider);
+    ahead.migrate();
+    syncPages(server, ahead);
+    a.db.exec("UPDATE notes SET mood = 'glad' WHERE id = 'n1'");
+    syncPages(server, ahead);
+    expect(a.db.exec("SELECT mood FROM notes")).toEqual([{ mood: null }]);
+  });
+
+  test("is sent, of a row the server derived from its write, the columns that changed", () => {
+    const { server, a } = caughtUp({
+      hooks: {
+        landed: (writes, _context, derived) =>
+          derived.patch("notes", "n1", { body: `after ${writes.map((w) => w.id).join()}` }),
+      },
+    });
+    insert(a, "n2", "two");
+    expect(carried(a.sync())).toEqual({
+      rows: [],
+      patches: [{ table: "notes", id: "n1", values: { body: "after n2" } }],
+    });
+    expect(a.rows()).toEqual(server.dump().notes!);
+  });
+});
+
+describe("live changes", () => {
+  /** `a` and `b` hold n1 and n2 at the head, and `last` is what the latest commit sends a reader that is not `a`. */
+  function live(options: SpaceOptions = {}) {
+    const commits: Commit[] = [];
+    const peers = setup(schema, { ...options, onCommit: (commit) => commits.push(commit) });
+    insert(peers.a, "n1", "one");
+    insert(peers.a, "n2", "two");
+    peers.a.sync();
+    peers.b.pull();
+    const text = () => peers.server.live(commits.at(-1)!, { rev: 1, client: "reader" });
+    return { ...peers, commits, text, last: () => JSON.parse(text()!) as LiveMessage };
+  }
+
+  test("a reader at the head a commit started from takes its changes and holds what the server holds", () => {
+    const { server, a, b, last } = live();
+    update(a, "n1", "title", "edited");
+    a.sync();
+    expect([...b.client.live(last())!]).toEqual(["notes"]);
+    a.db.exec("DELETE FROM notes WHERE id = 'n2'");
+    a.sync();
+    b.client.live(last());
+    insert(a, "n3", "three");
+    a.sync();
+    b.client.live(last());
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(b.client.cursor()).toBe(server.head());
+    expect(b.client.pending()).toBe(0);
+  });
+
+  test("a change carries only the columns whose value differs, and a write that changes nothing carries no row", () => {
+    const { server, last } = live();
+    const reput = () =>
+      server.write([
+        { table: "notes", id: "n1", op: "put", values: { title: "one", body: "new" } },
+      ]);
+    reput();
+    expect(last()).toEqual({
+      head: 3,
+      from: 2,
+      rows: [],
+      patches: [{ table: "notes", id: "n1", values: { body: "new" } }],
+    });
+    reput();
+    expect(last()).toEqual({ head: 4, from: 3, rows: [] });
+  });
+
+  test("changes that start past the reader's cursor are refused and write nothing", () => {
+    const { a, b, last } = live();
+    update(a, "n1", "title", "first");
+    a.sync();
+    update(a, "n1", "title", "second");
+    a.sync();
+    expect(b.client.live(last())).toBeNull();
+    expect(b.rows()[0]).toMatchObject({ title: "one" });
+    expect(b.client.cursor()).toBe(2);
+  });
+
+  test("a patch for a row the reader does not hold is refused, so that a pull brings the row", () => {
+    const { server, a, b, last } = live();
+    b.db.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 1)");
+    b.db.exec("DELETE FROM notes WHERE id = 'n1'");
+    b.db.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 0)");
+    update(a, "n1", "title", "edited");
+    update(a, "n2", "title", "also edited");
+    a.sync();
+    expect(b.client.live(last())).toBeNull();
+    expect(b.rows()).toEqual([row("n2", "two")]);
+    b.pull();
+    expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("a pending column edit holds its column against a live change, which lands the row's other columns", () => {
+    const { server, a, b, last } = live();
+    update(b, "n1", "body", "b's body");
+    update(a, "n1", "title", "a's title");
+    update(a, "n1", "body", "a's body");
+    a.sync();
+    b.client.live(last());
+    expect(b.rows()[0]).toEqual(row("n1", "a's title", { body: "b's body" }));
+    b.sync();
+    expect(server.dump().notes![0]).toEqual(row("n1", "a's title", { body: "b's body" }));
+  });
+
+  test("the client that made a commit is sent nothing, and a reader older than revisions a nudge to pull", () => {
+    const { server, a, commits } = live();
+    update(a, "n1", "title", "edited");
+    a.sync();
+    const commit = commits.at(-1)!;
+    expect(server.live(commit, { rev: 1, client: a.client.clientId() })).toBeNull();
+    expect(server.live(commit, { rev: 0, client: null })).toBe('{"head":3}');
+  });
+
+  test("changes larger than liveBytes go out as a nudge to pull", () => {
+    const { a, text } = live({ liveBytes: 200 });
+    insert(a, "n3", "t".repeat(200));
+    a.sync();
+    expect(text()).toBe('{"head":3}');
+  });
+
+  test("a greeting brings a reader that names its cursor the changes it missed, and any other reader the head", () => {
+    const { server, a, b } = live();
+    update(a, "n1", "title", "edited");
+    a.sync();
+    insert(a, "n3", "three");
+    a.sync();
+    const named = { rev: 1, client: b.client.clientId(), cursor: 2, space: server.space() };
+    const greeting = JSON.parse(server.greet(named)) as LiveMessage;
+    expect(greeting).toMatchObject({ head: 4, from: 2, space: server.space() });
+    b.client.live(greeting);
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(JSON.parse(server.greet({ ...named, cursor: null }))).toEqual({
+      head: 4,
+      space: server.space(),
+    });
   });
 });
 
@@ -1325,6 +1532,24 @@ describe("space hooks", () => {
       };
       return env;
     }
+
+    test("live changes reach a reader as its view shows them", () => {
+      const commits: Commit[] = [];
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema, {
+        hooks: shared,
+        onCommit: (commit) => commits.push(commit),
+      });
+      space.migrate();
+      space.sync(
+        { protocol: 2, client: "ann-device", cursor: 0, writes: [put(1, "a", { owner: "ann", title: "one" })] },
+        { user: "ann" },
+      );
+      const sentTo = (user: string) =>
+        JSON.parse(space.live(commits.at(-1)!, { rev: 1, client: `${user}-reader` }, { user })!);
+      expect(ids(sentTo("ann").rows)).toEqual(["notes:a:0"]);
+      expect(sentTo("bob")).toEqual({ head: 1, from: 0, rows: [] });
+    });
 
     test("a snapshot holds only the rows the reader sees", () => {
       const { space, sync } = shareSetup();

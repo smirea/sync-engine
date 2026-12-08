@@ -19,3 +19,19 @@ export function upsert(driver: SqlDriver, table: string, id: string, values: Val
     ).length > 0
   );
 }
+
+/**
+ * Sets the given columns of a row that exists, and writes nothing when they already hold these values. Answers
+ * whether it wrote, which is false too when there is no such row.
+ */
+export function update(driver: SqlDriver, table: string, id: string, values: Values): boolean {
+  const names = Object.keys(values);
+  if (!names.length) return false;
+  const params = names.map((n) => values[n]!);
+  return (
+    driver.exec(
+      `UPDATE ${table} SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ? AND (${names.join(", ")}) IS NOT (${names.map(() => "?").join(", ")}) RETURNING 1`,
+      [...params, id, ...params],
+    ).length > 0
+  );
+}

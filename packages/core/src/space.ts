@@ -9,6 +9,9 @@ import { rowKey, upsert } from "./sql.ts";
 import type {
   After,
   Column,
+  LiveMessage,
+  LiveReader,
+  PatchedRow,
   PulledRow,
   Rejected,
   Row,
@@ -88,6 +91,31 @@ export type SpaceOptions<C = void> = {
   serverMigration?: ServerMigration;
   /** Called after a committed transaction advances `head` (sync, write, change, or migration seed). */
   onHead?: (head: number) => void;
+  /**
+   * Called where `onHead` is, with what the transaction changed. A server hands it to `live` for each open socket, so
+   * a reader gets the change itself and makes no request.
+   */
+  onCommit?: (commit: Commit) => void;
+  /** Most bytes of a live message that carries changes; a larger one goes out as a nudge and is pulled. Default 16 KB. */
+  liveBytes?: number;
+};
+
+/** One row a transaction changed, as a reader who held the row before needs it. */
+export type CommitChange = {
+  readonly table: string;
+  readonly id: string;
+  /** `full` holds every column of a row that did not exist; `patch` only the columns whose value changed. */
+  readonly kind: "full" | "patch" | "deleted";
+  readonly values: Values;
+};
+
+/** What one committed transaction changed, from the head before it to the head after. */
+export type Commit = {
+  readonly from: number;
+  readonly head: number;
+  /** The client whose sync it was, null for the server's own writes. */
+  readonly client: string | null;
+  readonly changes: readonly CommitChange[];
 };
 
 export type Space<C = void> = {
@@ -95,6 +123,17 @@ export type Space<C = void> = {
   sync(request: SyncRequest, context: C): SyncResponse;
   /** The id minted when the space was created, which every protocol 2 response carries. */
   space(): string;
+  /**
+   * The first message for a live socket: the head and the space, with the changes since the reader's cursor when it
+   * named one that a delta answers, so a reconnect that missed a few rows makes no request.
+   */
+  greet(reader: LiveReader, context: C): string;
+  /**
+   * What to send one live socket for a commit, from inside `onCommit`: the changes for a reader at revision 1, a
+   * nudge to pull for an older one or when the changes exceed `liveBytes`, and null for the socket of the client
+   * that made the commit, which has them in its response.
+   */
+  live(commit: Commit, reader: Pick<LiveReader, "rev" | "client">, context: C): string | null;
   /**
    * Applies the server's own writes through the hooks, as the client `server`, in one transaction. With `atomic`, one
    * refusal rolls the whole call back and nothing applies. Answers the refusals and the head after the call.
@@ -168,6 +207,36 @@ function checkValues(table: Table, write: Extract<Write, { values: Values }>): C
   return { values };
 }
 
+/**
+ * How a change comes back to the client that synced it: not at all when its own write applied as sent, as the
+ * columns that changed when the server wrote the row, or as the whole current row when its write applied otherwise.
+ */
+type Echo = 0 | 1 | 2;
+const [ECHO_NONE, ECHO_SPARSE, ECHO_CURRENT] = [0, 1, 2] as const;
+type Scope = { table: Table; only?: Values };
+type Tracked = { table: string; id: string; kind: CommitChange["kind"]; values: Values; echo: Echo };
+
+/** Whether the server's row now holds what the client's own copy does, given that it held the row as it was before. */
+function asSent(table: Table, sent: Write, applied: Write): boolean {
+  if (sent.op === "delete" || applied.op === "delete") return true;
+  for (const name of Object.keys(sent.values)) {
+    // A column the server lacks stays on the client only, which the row coming back resets.
+    if (!table.columns.some((column) => column.name === name)) return false;
+  }
+  for (const [name, value] of Object.entries(applied.values)) {
+    const given = sent.values[name];
+    // A put the client sent without a column comes from a client that lacks the column.
+    if (given === undefined ? applied.op === "patch" : given !== value) return false;
+  }
+  return true;
+}
+
+const withoutId = (row: PulledRow): PulledRow => {
+  if (row.deleted || !("id" in row.values)) return row;
+  const { id: _, ...values } = row.values;
+  return { ...row, values };
+};
+
 const columnList = (table: Table) => table.columns.map((c) => c.name).join(", ");
 const wire = (table: Table, row: Row): Values =>
   Object.fromEntries(table.columns.map((c) => [c.name, row[c.name] as Value]));
@@ -181,9 +250,11 @@ export function createSpace<C = void>(
   options: SpaceOptions<C> = {},
 ): Space<C> {
   const tables = new Map(schema.tables.map((table) => [table.name, table]));
+  const everything: Scope[] = schema.tables.map((table) => ({ table }));
   const retention = options.retention ?? 30 * DAY;
   const compactEvery = options.compactEvery ?? DAY / 24;
   const pageSize = options.pageSize ?? 1000;
+  const liveBytes = options.liveBytes ?? 16_384;
   const now = options.now ?? Date.now;
   const hooks = options.hooks ?? {};
   if (!Number.isInteger(pageSize) || pageSize < 1)
@@ -197,6 +268,8 @@ export function createSpace<C = void>(
   let txHead: number | null = null;
   let txHeadStart: number | null = null;
   let txHeadDirty = false;
+  let txChanges = new Map<string, Tracked>();
+  let txClient: string | null = null;
 
   const meta = (key: string) => {
     const row = driver.exec("SELECT value FROM _meta WHERE key = ?", [key])[0];
@@ -231,14 +304,26 @@ export function createSpace<C = void>(
 
   function withTx<T>(fn: () => T): T {
     const outer = txDepth === 0;
-    let notifyHead: number | null = null;
+    let commit: Commit | null = null;
     const result = driver.transaction(() => {
       txDepth++;
       try {
         const value = fn();
         if (outer && txHeadDirty && txHead !== null) {
           setMeta("head", txHead);
-          if (txHeadStart === null || txHead > txHeadStart) notifyHead = txHead;
+          if (txHeadStart !== null && txHead > txHeadStart) {
+            commit = {
+              from: txHeadStart,
+              head: txHead,
+              client: txClient,
+              changes: [...txChanges.values()].map(({ table, id, kind, values }) => ({
+                table,
+                id,
+                kind,
+                values,
+              })),
+            };
+          }
           txHeadDirty = false;
         }
         return value;
@@ -248,10 +333,15 @@ export function createSpace<C = void>(
           txHead = null;
           txHeadStart = null;
           txHeadDirty = false;
+          txChanges = new Map();
+          txClient = null;
         }
       }
     });
-    if (notifyHead !== null) options.onHead?.(notifyHead);
+    if (commit !== null) {
+      options.onHead?.((commit as Commit).head);
+      options.onCommit?.(commit);
+    }
     return result;
   }
 
@@ -277,7 +367,7 @@ export function createSpace<C = void>(
     };
   }
 
-  const live = (table: Table, row: Row): PulledRow => ({
+  const liveRow = (table: Table, row: Row): PulledRow => ({
     table: table.name,
     id: String(row.id),
     deleted: 0,
@@ -287,30 +377,59 @@ export function createSpace<C = void>(
   const current = (table: Table, id: string, deleted: SqlValue | undefined): PulledRow[] => {
     if (deleted) return [{ table: table.name, id, deleted: 1 }];
     const row = driver.exec(`SELECT ${columnList(table)} FROM ${table.name} WHERE id = ?`, [id])[0];
-    return row ? [live(table, row)] : [];
+    return row ? [liveRow(table, row)] : [];
   };
 
+  /**
+   * One page of the scope's rows in table order then id. A table with `only` gives, as patches, those columns of the
+   * rows where one of them holds another value than the one named, which is all a reader that just added the columns
+   * lacks.
+   */
   function snapshot(
-    scope: readonly Table[],
+    scope: readonly Scope[],
     after: After | null,
     limit: number | null,
-  ): { rows: PulledRow[]; next: After | null } {
-    const rows: PulledRow[] = [];
-    const found = after ? scope.findIndex((table) => table.name === after.table) : -1;
+    view?: View,
+  ): { rows: PulledRow[]; patches: PatchedRow[]; next: After | null } {
+    const items: (PulledRow | PatchedRow)[] = [];
+    const split = (next: After | null) => ({
+      rows: items.filter((item): item is PulledRow => "deleted" in item),
+      patches: items.filter((item): item is PatchedRow => !("deleted" in item)),
+      next,
+    });
+    const found = after ? scope.findIndex(({ table }) => table.name === after.table) : -1;
     const start = Math.max(0, found);
     for (let i = start; i < scope.length; i++) {
-      const table = scope[i]!;
-      const from = after && i === found ? [after.id] : [];
-      const sql = `SELECT ${columnList(table)} FROM ${table.name}${from.length ? " WHERE id > ?" : ""} ORDER BY id LIMIT ?`;
-      for (const row of driver.exec(sql, [...from, limit === null ? -1 : limit + 1 - rows.length]))
-        rows.push(live(table, row));
-      if (limit !== null && rows.length > limit) {
-        rows.length = limit;
-        const last = rows[limit - 1]!;
-        return { rows, next: { table: last.table, id: last.id } };
+      const { table, only } = scope[i]!;
+      const names = only && table.columns.filter((c) => c.name !== "id" && c.name in only);
+      if (names && !names.length) continue;
+      const where = [
+        ...(names ? [`(${names.map((c) => `${c.name} IS NOT ?`).join(" OR ")})`] : []),
+        ...(after && i === found ? ["id > ?"] : []),
+      ];
+      const sql = `SELECT ${columnList(table)} FROM ${table.name}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`;
+      const params = [
+        ...(names?.map((c) => only![c.name]!) ?? []),
+        ...(after && i === found ? [after.id] : []),
+        limit === null ? -1 : limit + 1 - items.length,
+      ];
+      for (const row of driver.exec(sql, params)) {
+        if (!names) items.push(liveRow(table, row));
+        else if (!view || view.sees(table.name, wire(table, row))) {
+          items.push({
+            table: table.name,
+            id: String(row.id),
+            values: Object.fromEntries(names.map((c) => [c.name, row[c.name] as Value])),
+          });
+        }
+      }
+      if (limit !== null && items.length > limit) {
+        items.length = limit;
+        const last = items[limit - 1]!;
+        return split({ table: last.table, id: last.id });
       }
     }
-    return { rows, next: null };
+    return split(null);
   }
 
   const delta = (cursor: number): PulledRow[] =>
@@ -386,49 +505,69 @@ export function createSpace<C = void>(
     return horizon;
   }
 
-  const touch = (write: Pick<Write, "table" | "id" | "op">, deleted: 0 | 1) => {
+  /** Gives the row its seq and records the change as a reader that held the row before the transaction needs it. */
+  const touch = (
+    table: string,
+    id: string,
+    kind: CommitChange["kind"],
+    values: Values,
+    echo: Echo,
+  ) => {
     const seq = nextSeq();
-    const deletedAt = deleted === 1 ? now() : null;
+    const deleted = kind === "deleted" ? 1 : 0;
     driver.exec(
       'INSERT INTO _changes ("table", id, seq, deleted, deleted_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT("table", id) DO UPDATE SET seq = excluded.seq, deleted = excluded.deleted, deleted_at = excluded.deleted_at',
-      [write.table, write.id, seq, deleted, deletedAt],
+      [table, id, seq, deleted, deleted ? now() : null],
     );
+    const key = rowKey(table, id);
+    const earlier = txChanges.get(key);
+    // Columns changed twice add up, and a row that was new or gone within the transaction stays a whole row.
+    const merged =
+      kind === "patch" && earlier && earlier.kind !== "deleted"
+        ? { kind: earlier.kind, values: { ...earlier.values, ...values } }
+        : { kind, values };
+    txChanges.delete(key);
+    txChanges.set(key, { table, id, ...merged, echo: Math.max(earlier?.echo ?? 0, echo) as Echo });
   };
 
-  /** Runs a checked write. Answers whether it counted. */
-  const apply = (table: Table, write: Write): boolean => {
-    switch (write.op) {
-      case "delete":
-        driver.exec(`DELETE FROM ${table.name} WHERE id = ?`, [write.id]);
-        touch(write, 1);
-        return true;
-      case "put":
-        upsert(driver, table.name, write.id, write.values);
-        touch(write, 0);
-        return true;
-      case "patch": {
-        const names = Object.keys(write.values);
-        if (names.length) {
-          driver.exec(
-            `UPDATE ${table.name} SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ?`,
-            [...names.map((n) => write.values[n]!), write.id],
-          );
-        }
-        touch(write, 0);
-        return true;
-      }
+  const rowOf = (table: Table, id: string): Row | undefined =>
+    driver.exec(`SELECT ${columnList(table)} FROM ${table.name} WHERE id = ?`, [id])[0];
+
+  /**
+   * Runs a checked write against the row as it was, writing only the columns whose value differs, so a write that
+   * changes nothing costs the app table nothing and a reader is sent nothing but what changed.
+   */
+  const apply = (table: Table, write: Write, before: Row | undefined, echo: Echo) => {
+    if (write.op === "delete") {
+      driver.exec(`DELETE FROM ${table.name} WHERE id = ?`, [write.id]);
+      touch(table.name, write.id, "deleted", {}, echo);
+      return;
     }
+    if (!before) {
+      upsert(driver, table.name, write.id, write.values);
+      touch(table.name, write.id, "full", write.values, echo);
+      return;
+    }
+    const changed: Values = {};
+    for (const [name, value] of Object.entries(write.values)) {
+      if (before[name] !== value) changed[name] = value;
+    }
+    const names = Object.keys(changed);
+    if (names.length) {
+      driver.exec(
+        `UPDATE ${table.name} SET ${names.map((n) => `${n} = ?`).join(", ")} WHERE id = ?`,
+        [...names.map((n) => changed[n]!), write.id],
+      );
+    }
+    touch(table.name, write.id, "patch", changed, echo);
   };
 
-  const checked = (table: Table, write: Write): Write | string | null => {
+  /** The write with its values checked, a reason to refuse it, or null for a patch of a row that is not there. */
+  const checked = (table: Table, write: Write, before: Row | undefined): Write | string | null => {
     if (write.op === "delete") return write;
     const checked = checkValues(table, write);
     if ("reason" in checked) return checked.reason;
-    if (
-      write.op === "patch" &&
-      !driver.exec(`SELECT 1 FROM ${table.name} WHERE id = ?`, [write.id]).length
-    )
-      return null;
+    if (write.op === "patch" && !before) return null;
     return { ...write, values: checked.values };
   };
 
@@ -437,7 +576,12 @@ export function createSpace<C = void>(
    * and the write it answers is checked again, so a stamp of the wrong type is refused like a client's, and it may
    * not move to another table, row, or op.
    */
-  function admitted(table: Table, write: Write, context: C): Write | string | null {
+  function admitted(
+    table: Table,
+    write: Write,
+    context: C,
+    before: Row | undefined,
+  ): Write | string | null {
     let outcome: Write | string | null;
     try {
       outcome = hooks.admit!(write, context);
@@ -449,7 +593,7 @@ export function createSpace<C = void>(
     if (outcome.table !== write.table || outcome.id !== write.id || outcome.op !== write.op) {
       return "admit changed the write's table, id or op";
     }
-    return checked(table, outcome);
+    return checked(table, outcome, before);
   }
 
   /**
@@ -459,24 +603,33 @@ export function createSpace<C = void>(
   function applyAll(
     writes: readonly Write[],
     context: C,
+    client: string | null,
   ): { rejected: Rejected[]; skipped: { table: string; id: string }[] } {
     const rejected: Rejected[] = [];
     const skipped: { table: string; id: string }[] = [];
     const counted: Write[] = [];
+    txClient = client;
 
     for (const write of writes) {
       const table = tables.get(write.table);
+      const before = table && write.op !== "delete" ? rowOf(table, write.id) : undefined;
       let outcome: Write | string | null = table
-        ? checked(table, write)
+        ? checked(table, write, before)
         : `unknown table ${write.table}`;
       if (outcome !== null && typeof outcome !== "string" && hooks.admit)
-        outcome = admitted(table!, outcome, context);
+        outcome = admitted(table!, outcome, context, before);
       if (typeof outcome === "string") {
         rejected.push({ seq: write.seq, table: write.table, id: write.id, reason: outcome });
         continue;
       }
-      if (!outcome) skipped.push({ table: write.table, id: write.id });
-      else if (apply(table!, outcome)) counted.push(outcome);
+      if (!outcome) {
+        skipped.push({ table: write.table, id: write.id });
+        continue;
+      }
+      const echo =
+        client === null ? ECHO_SPARSE : asSent(table!, write, outcome) ? ECHO_NONE : ECHO_CURRENT;
+      apply(table!, outcome, before, echo);
+      counted.push(outcome);
     }
 
     if (counted.length && hooks.landed) hooks.landed(counted, context, writer);
@@ -488,9 +641,10 @@ export function createSpace<C = void>(
       const table = tables.get(name);
       if (!table) throw new Error(`unknown table ${name}`);
       const write = { seq: 0, table: name, id, op, values: values ?? {} } as Write;
-      const outcome = checked(table, write);
+      const before = op === "delete" ? undefined : rowOf(table, id);
+      const outcome = checked(table, write, before);
       if (typeof outcome === "string") throw new Error(`${name} ${id}: ${outcome}`);
-      if (outcome) apply(table, outcome);
+      if (outcome) apply(table, outcome, before, ECHO_SPARSE);
     };
     return {
       put: (table, id, values) => derived("put", table, id, values),
@@ -517,7 +671,7 @@ export function createSpace<C = void>(
         fresh.push(write);
       }
       const { rejected, skipped } = fresh.length
-        ? applyAll(fresh, context)
+        ? applyAll(fresh, context, request.client)
         : { rejected: [], skipped: [] };
 
       if (last !== acked) {
@@ -547,7 +701,12 @@ export function createSpace<C = void>(
       // A refresh rides on a cursor that is good for a delta: the client keeps that cursor and pulls the delta once
       // the tables are in. A cursor that gets a full snapshot gets it from the first page, whatever the refresh says.
       const refresh = request.protocol === 2 && !full ? request.refresh : undefined;
-      const scope = refresh && schema.tables.filter((table) => refresh.tables.includes(table.name));
+      const rev = request.protocol === 2 ? (request.rev ?? 0) : 0;
+      const scope: Scope[] | undefined =
+        refresh &&
+        schema.tables
+          .filter((table) => refresh.tables.includes(table.name))
+          .map((table) => ({ table, only: refresh.columns?.[table.name] }));
       const snapshotting = full || scope !== undefined;
 
       // Empty pull at current head: no writes arrived and no row in `_changes` has `seq > head`, so skip both
@@ -562,29 +721,140 @@ export function createSpace<C = void>(
         return response;
       }
 
-      const page = scope
-        ? snapshot(scope, refresh!.after ?? null, pageSize)
-        : full
-          ? snapshot(schema.tables, after, paged ? pageSize : null)
-          : { rows: delta(request.cursor), next: null };
       const view = hooks.view?.(context);
       // A skipped write was acked without landing, so the client gets the server's row back like a refused one. So
       // does a replayed write: the response that told the client whether it landed, and with which row, was lost.
       const repaired = [...rejected, ...skipped, ...replayed];
+      const repairedKeys = new Set(repaired.map((r) => rowKey(r.table, r.id)));
+      // A client at revision 1 whose cursor was the head holds every row as it was before this request, under its own
+      // pending edits. Its own writes that applied as sent tell it nothing, and nothing else changed but what this
+      // transaction did, so the rows come from the transaction and `_changes` is not read.
+      const caughtUp = rev >= 1 && !snapshotting && request.cursor === syncMeta.head;
+      const quiet = (change: Tracked) =>
+        change.echo === ECHO_NONE && !repairedKeys.has(rowKey(change.table, change.id));
+      let page: { rows: PulledRow[]; patches?: PatchedRow[]; next: After | null };
+      let patches: PatchedRow[] = [];
+      if (scope) {
+        page = snapshot(scope, refresh!.after ?? null, pageSize, view);
+        patches = page.patches!;
+      } else if (full) page = snapshot(everything, after, paged ? pageSize : null);
+      else if (caughtUp && !view) {
+        const changes = [...txChanges.values()].filter(
+          (change) => !quiet(change) && !repairedKeys.has(rowKey(change.table, change.id)),
+        );
+        const whole = changes.filter((change) => change.echo === ECHO_CURRENT);
+        const sparse = sparseRows(changes.filter((change) => change.echo !== ECHO_CURRENT));
+        patches = sparse.patches;
+        page = {
+          rows: [
+            ...whole.flatMap((change) =>
+              current(tables.get(change.table)!, change.id, change.kind === "deleted" ? 1 : 0),
+            ),
+            ...sparse.rows,
+          ],
+          next: null,
+        };
+      } else page = { rows: delta(request.cursor), next: null };
       let rows = withRejected(
         view?.expand && !snapshotting ? [...page.rows, ...view.expand(page.rows)] : page.rows,
         repaired,
       );
-      if (view) rows = filtered(view, rows, new Set(repaired.map((r) => rowKey(r.table, r.id))));
+      if (view) rows = filtered(view, rows, repairedKeys);
+      if (caughtUp && view) {
+        // Dropped only where the row that would go out is the client's own write: a tombstone for a row it wrote
+        // and may no longer see still goes.
+        rows = rows.filter((row) => {
+          const change = txChanges.get(rowKey(row.table, row.id));
+          return !change || !quiet(change) || (row.deleted === 1) !== (change.kind === "deleted");
+        });
+      }
+      if (rev >= 1) rows = rows.map(withoutId);
       const response: SyncResponse = { head, acked: last, rejected, snapshot: snapshotting, rows };
       if (paged) {
         response.next = page.next;
         response.space = space;
       }
-      if (scope) response.tables = scope.map((table) => table.name);
+      // The tables this page holds whole. Of one refreshed by column the reader keeps every row it has.
+      if (scope) response.tables = scope.filter(({ only }) => !only).map(({ table }) => table.name);
+      if (patches.length) response.patches = patches;
       if (now() - syncMeta.compactedAt > compactEvery) compactNow(syncMeta.horizon);
       return response;
     });
+  }
+
+  /** The changes as a reader that held every row before them takes them: whole rows, tombstones and patches. */
+  function sparseRows(changes: readonly CommitChange[]): {
+    rows: PulledRow[];
+    patches: PatchedRow[];
+  } {
+    const rows: PulledRow[] = [];
+    const patches: PatchedRow[] = [];
+    for (const { table, id, kind, values } of changes) {
+      if (kind === "deleted") rows.push({ table, id, deleted: 1 });
+      else if (kind === "full") rows.push({ table, id, deleted: 0, values });
+      else if (Object.keys(values).length) patches.push({ table, id, values });
+    }
+    return { rows, patches };
+  }
+
+  const nudge = (head: number) => JSON.stringify({ head } satisfies LiveMessage);
+  const fits = (message: LiveMessage): string | null => {
+    const text = JSON.stringify(message);
+    return text.length > liveBytes ? null : text;
+  };
+  const shared = new WeakMap<Commit, string | null>();
+
+  function live(
+    commit: Commit,
+    reader: Pick<LiveReader, "rev" | "client">,
+    context: C,
+  ): string | null {
+    if (reader.rev < 1) return nudge(commit.head);
+    if (commit.client !== null && reader.client === commit.client) return null;
+    const { from, head } = commit;
+    const view = hooks.view?.(context);
+    if (!view) {
+      // Every reader of a space without views is sent the same text.
+      if (!shared.has(commit)) {
+        const { rows, patches } = sparseRows(commit.changes);
+        shared.set(commit, fits({ head, from, rows, ...(patches.length ? { patches } : {}) }));
+      }
+      return shared.get(commit) ?? nudge(head);
+    }
+    // A view decides on whole rows, and a row the reader starts to see is one it does not hold.
+    const changed = commit.changes.flatMap(({ table, id, kind }) =>
+      current(tables.get(table)!, id, kind === "deleted" ? 1 : 0),
+    );
+    const rows = filtered(
+      view,
+      view.expand ? [...changed, ...view.expand(changed)] : changed,
+      new Set(),
+    ).map(withoutId);
+    return fits({ head, from, rows }) ?? nudge(head);
+  }
+
+  function greet(reader: LiveReader, context: C): string {
+    const id = spaceId();
+    const head = readHead();
+    const { cursor } = reader;
+    if (reader.rev >= 1 && reader.space === id && cursor !== null && cursor > 0 && cursor < head) {
+      const response = sync(
+        { protocol: 2, client: reader.client ?? "", cursor, writes: [], space: id, rev: reader.rev },
+        context,
+      );
+      if (!response.snapshot) {
+        const { rows, patches } = response;
+        const message = fits({
+          head: response.head,
+          space: id,
+          from: cursor,
+          rows,
+          ...(patches?.length ? { patches } : {}),
+        });
+        if (message) return message;
+      }
+    }
+    return JSON.stringify({ head, space: id } satisfies LiveMessage);
   }
 
   function write(writes: readonly ServerWrite[], context: C, { atomic = false } = {}) {
@@ -592,6 +862,7 @@ export function createSpace<C = void>(
       const { rejected } = applyAll(
         writes.map((write) => ({ ...write, seq: 0 }) as Write),
         context,
+        null,
       );
       if (atomic && rejected.length) throw new Refused(rejected);
       return { rejected, head: readHead() };
@@ -630,6 +901,8 @@ export function createSpace<C = void>(
       });
     },
     space: spaceId,
+    greet,
+    live,
     sync,
     write,
     change: (fn) => withTx(() => fn(writer)),

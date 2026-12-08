@@ -6,6 +6,7 @@ import {
   createSpace,
   defineSchema,
   handleSync,
+  type Commit,
   type SqlDriver,
   type SyncRequest,
   type SyncResponse,
@@ -37,15 +38,21 @@ afterEach(() => {
 
 /** A space answered in-process: `fetch` hands each request to `handleSync`, so no port or network is involved. */
 function server(options: { pageSize?: number; authorize?: (request: Request) => boolean } = {}) {
-  const space = createSpace(bunSqlite(":memory:"), schema, { pageSize: options.pageSize });
+  const commits: Commit[] = [];
+  const space = createSpace(bunSqlite(":memory:"), schema, {
+    pageSize: options.pageSize,
+    onCommit: (commit) => commits.push(commit),
+  });
   space.migrate();
+  /** What the server sends a revision 1 reader's socket for its latest commit. */
+  const live = () => space.live(commits.at(-1)!, { rev: 1, client: "reader" })!;
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init);
     if (options.authorize && !options.authorize(request))
       return new Response("unauthorized", { status: 401 });
     return handleSync(space, request);
   }) as typeof globalThis.fetch;
-  return { space, fetch };
+  return { space, fetch, live };
 }
 
 /** WebSockets that open, deliver and close only when a test says so. */
@@ -117,9 +124,9 @@ describe("createSyncClient", () => {
   test("a server older than spaces keeps a client in deltas after its first snapshot", async () => {
     const { fetch } = server();
     const responses: SyncResponse[] = [];
-    // A server from before spaces drops the request's `space` as an unknown key and never sends one.
+    // A server from before spaces drops the request's `space` and `rev` as unknown keys and never sends a space.
     const older = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const { space: _sent, ...request } = JSON.parse(String(init!.body));
+      const { space: _sent, rev: _rev, ...request } = JSON.parse(String(init!.body));
       const reply = await fetch(input, { ...init, body: JSON.stringify(request) });
       const { space: _answered, ...response } = (await reply.json()) as SyncResponse;
       responses.push(response);
@@ -238,8 +245,8 @@ describe("createSyncClient", () => {
     const third = a.client.sync().then((response) => (resolved.push("third"), response));
     expect(a.client.status().syncing).toBe(true);
 
-    expect((await first).rows.map((r) => r.id)).toEqual(["n1"]);
-    expect((await second).rows.map((r) => r.id)).toEqual(["n2"]);
+    expect((await first).acked).toBe(1);
+    expect((await second).acked).toBe(2);
     expect(await third).toBe(await second);
     expect(resolved).toEqual(["first", "second", "third"]);
     expect(calls).toHaveLength(2);
@@ -629,6 +636,81 @@ describe("createSyncClient", () => {
     await Promise.resolve();
     expect(requests).toBe(1);
     expect(a.client.status().cursor).toBe(1);
+  });
+
+  test("changes on the live socket that start at the cursor are applied without a request, and others are pulled", async () => {
+    const { fetch, live, space } = server();
+    let requests = 0;
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const a = peer(fetch);
+    insert(a.db, "n1", "one");
+    await a.client.sync();
+    const socket = sockets();
+    const b = peer(counting, { WebSocket: socket.Socket });
+    await b.client.sync();
+    b.client.start();
+    socket.created[0]!.open();
+    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+
+    a.db.exec("UPDATE notes SET title = 'edited' WHERE id = 'n1'");
+    await a.client.sync();
+    const changed = b.nextChange();
+    socket.created[0]!.message(live());
+    expect(await changed).toEqual(new Set(["notes"]));
+    expect(b.rows()).toEqual([{ id: "n1", title: "edited", done: 0 }]);
+    expect(b.client.status().cursor).toBe(space.head());
+    expect(requests).toBe(1);
+
+    // The socket missed one commit, so the next message starts past the cursor.
+    insert(a.db, "n2", "two");
+    await a.client.sync();
+    a.db.exec("UPDATE notes SET done = 1 WHERE id = 'n2'");
+    await a.client.sync();
+    const pulled = settled(b.client);
+    socket.created[0]!.message(live());
+    await pulled;
+    expect(requests).toBe(2);
+    expect(b.rows()).toEqual(a.rows());
+  });
+
+  test("changes heard on the live socket during a sync are applied when it settles, without another request", async () => {
+    const { fetch, live, space } = server();
+    const socket = sockets();
+    let requests = 0;
+    const gate = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const a = peer(fetch);
+    const gated = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await fetch(input, init);
+      if (++requests === 2) {
+        // Another device commits right after this push, and its changes reach the socket before the response.
+        insert(a.db, "n2", "theirs");
+        await a.client.sync();
+        socket.created[0]!.message(live());
+        reached.resolve();
+        await gate.promise;
+      }
+      return response;
+    }) as typeof fetch;
+    const b = peer(gated, { WebSocket: socket.Socket });
+    insert(a.db, "n0", "seed");
+    await a.client.sync();
+    await b.client.sync();
+    b.client.start();
+    socket.created[0]!.open();
+    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+
+    insert(b.db, "n1", "mine");
+    const pushed = b.client.sync();
+    await reached.promise;
+    gate.resolve();
+    await pushed;
+    expect(b.rows().map((row) => row.id)).toEqual(["n0", "n1", "n2"]);
+    expect(b.client.status().cursor).toBe(space.head());
+    expect(requests).toBe(2);
   });
 
   test("wake probes an open up-to-date socket with a ping instead of firing an HTTP pull", async () => {

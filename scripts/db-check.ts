@@ -83,6 +83,24 @@ const HOT_QUERIES: QueryCheck[] = [
     mustInclude: [/SEARCH _changes USING (?:COVERING )?INDEX _changes_deleted_at/i],
   },
   {
+    name: "row as it was before a put or a patch",
+    sql: "SELECT id, name, qty FROM items WHERE id = ?",
+    params: ["a"],
+    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+  },
+  {
+    name: "changed-columns update",
+    sql: "UPDATE items SET qty = ? WHERE id = ?",
+    params: [1, "a"],
+    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+  },
+  {
+    name: "refresh page of an added column, ordered by id",
+    sql: "SELECT id, name, qty FROM items WHERE (qty IS NOT ?) AND id > ? ORDER BY id LIMIT ?",
+    params: [null, "a", 1000],
+    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+  },
+  {
     name: "snapshot page ordered by id",
     sql: "SELECT id, name, qty FROM items WHERE id > ? ORDER BY id LIMIT ?",
     params: ["a", 1000],
