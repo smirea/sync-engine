@@ -305,6 +305,9 @@ export function createSpace<C = void>(
     if (!row) throw new Error("space is not migrated");
     return Number(row.value);
   };
+  /** A key a database restored from an older backup may lack until its next migrate. */
+  const metaOr = (key: string, missing: number) =>
+    Number(driver.exec("SELECT value FROM _meta WHERE key = ?", [key])[0]?.value ?? missing);
   const setMeta = (key: string, value: number) =>
     driver.exec("UPDATE _meta SET value = ? WHERE key = ?", [value, key]);
   const spaceId = () =>
@@ -617,7 +620,7 @@ export function createSpace<C = void>(
     if (expired !== null && expired !== undefined) {
       // A horizon compaction did not leave was moved by the app, as after a restore, to send every reader below it
       // the rows whole. Those readers still get them once compaction moves the horizon on.
-      if (meta("compacted_to") !== horizon) setMeta("lean_from", horizon);
+      if (metaOr("compacted_to", -1) !== horizon) setMeta("lean_from", horizon);
       horizon = Math.max(horizon, Number(expired));
       driver.exec("DELETE FROM _changes WHERE deleted = 1 AND deleted_at < ?", [cutoff]);
       setMeta("horizon", horizon);
@@ -859,8 +862,8 @@ export function createSpace<C = void>(
         request.refresh === undefined &&
         request.cursor > 0 &&
         request.cursor < syncMeta.horizon &&
-        meta("compacted_to") === syncMeta.horizon &&
-        request.cursor >= meta("lean_from");
+        metaOr("compacted_to", -1) === syncMeta.horizon &&
+        request.cursor >= metaOr("lean_from", Infinity);
 
       // Empty pull at current head: no writes arrived and no row in `_changes` has `seq > head`, so skip both
       // `_changes` and the app view hook while preserving the client's real `acked` and periodic compaction.
