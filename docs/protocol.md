@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 ```
 
-The server creates these tables, and each app table, `WITHOUT ROWID`: the primary key is the table's own tree, so an insert writes one entry where a rowid table writes the row and an entry of the key's index. A table that exists stays as it was created, so a database from before this keeps its rowid tables and every statement reads and writes both shapes alike. The clients' DDL is unchanged.
+The server creates these tables, and each app table, `WITHOUT ROWID`: the primary key is the table's own tree, so an insert writes one entry where a rowid table writes the row and an entry of the key's index. A table that exists stays as it was created, so a database from before this keeps its rowid tables and every statement of the engine reads and writes both shapes alike. An app's own SQL must not name `rowid` on a synced table, which only the older shape has. The clients' DDL is unchanged.
 
 `_meta` holds integers, all 0 on a fresh space and inserted with `INSERT OR IGNORE` on every migrate, so an existing space gains them on upgrade:
 
