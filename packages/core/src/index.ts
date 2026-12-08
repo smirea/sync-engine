@@ -29,10 +29,15 @@ export {
 export { createClient, type Applied, type Client, type SnapshotProgress } from "./client.ts";
 export {
   bearerToken,
+  BodyTooLarge,
   fromTerse,
+  GZIP_MIN_BYTES,
+  gzipBody,
   handleSync,
   LIVE_PROTOCOL,
   liveReader,
+  MAX_INFLATED_BYTES,
+  requestText,
   SyncRequestSchema,
   terse,
   withBearer,

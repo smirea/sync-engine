@@ -1,6 +1,8 @@
 import {
   createClient,
   fromTerse,
+  GZIP_MIN_BYTES,
+  gzipBody,
   LIVE_PROTOCOL,
   type LiveMessage,
   QuotaCooldownError,
@@ -244,16 +246,39 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     if (!unauthorized && activeCooldown() === null) void serialized().catch(() => {});
   };
 
+  /** Set once this server turned out not to read a gzipped body, until the next start of the app. */
+  let plain = false;
+
+  /**
+   * A large push goes up gzipped. No server is asked first whether it reads one: a server from before this answers
+   * 400, and a proxy or a CORS rule may refuse the header outright, so a gzipped request that fails goes again as it
+   * is, and when that one is answered nothing is gzipped for the rest of the run.
+   */
+  async function send(text: string): Promise<Response> {
+    const headers = {
+      ...options.headers,
+      "content-type": "application/json",
+      ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+    };
+    const asIs = () => fetchFn(`${options.endpoint}/sync`, { method: "POST", headers, body: text });
+    const zipped = !plain && text.length >= GZIP_MIN_BYTES ? await gzipBody(text) : null;
+    if (!zipped) return asIs();
+    let reply: Response | null = null;
+    try {
+      reply = await fetchFn(`${options.endpoint}/sync`, {
+        method: "POST",
+        headers: { ...headers, "content-encoding": "gzip" },
+        body: zipped,
+      });
+    } catch {}
+    if (reply && reply.status !== 400 && reply.status !== 415) return reply;
+    const again = await asIs();
+    if (again.ok) plain = true;
+    return again;
+  }
+
   async function post(writes: Write[]): Promise<SyncResponse> {
-    const reply = await fetchFn(`${options.endpoint}/sync`, {
-      method: "POST",
-      headers: {
-        ...options.headers,
-        "content-type": "application/json",
-        ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
-      },
-      body: JSON.stringify(core.request(writes)),
-    });
+    const reply = await send(JSON.stringify(core.request(writes)));
     if (reply.status === 401) throw new Unauthorized(`sync failed with 401: ${await reply.text()}`);
     const cooldownUntil = parseCooldownUntil(reply, now(), jitter());
     if (cooldownUntil !== null) throw new QuotaCooldownError(cooldownUntil, now());

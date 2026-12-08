@@ -2,7 +2,8 @@
  * Measures what each sync operation costs in the units Cloudflare bills a SQLite Durable Object: rows read and rows
  * written, index entries included, as the storage cursor counts them. Two real sync clients talk to the engine's
  * Durable Object under `wrangler dev`, whose meter is read before and after each operation:
- * `bun scripts/bench-rows.ts`. `scripts/bench-wire.ts` measures the same operations in bytes.
+ * `bun scripts/bench-rows.ts`. `scripts/bench-wire.ts` measures the same operations in bytes. With `--legacy` the
+ * tables are the ones a database from before `WITHOUT ROWID` keeps, each with its key in an index of its own.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +27,7 @@ const wrangler = Bun.spawn(
     String(port),
     "--persist-to",
     state,
+    ...(process.argv.includes("--legacy") ? ["--var", "LEGACY:1"] : []),
   ],
   {
     stdin: "ignore",

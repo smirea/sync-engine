@@ -296,6 +296,47 @@ describe("createSyncClient", () => {
     expect(requests).toBe(3);
   });
 
+  /** A server whose requests are noted by how their body was encoded; `reads` says whether it takes gzip. */
+  function encodings(reads: { gzip: boolean }) {
+    const { space, fetch } = server();
+    const seen: (string | null)[] = [];
+    const noting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init);
+      const encoding = request.headers.get("content-encoding");
+      seen.push(encoding);
+      if (encoding && !reads.gzip) return Response.json({ error: "body is not JSON" }, { status: 400 });
+      return fetch(request);
+    }) as typeof globalThis.fetch;
+    return { space, seen, fetch: noting };
+  }
+  const long = (word: string) => word.repeat(400);
+
+  test("a push of a kilobyte or more goes up gzipped and lands as written, and a smaller one goes up as it is", async () => {
+    const { space, seen, fetch } = encodings({ gzip: true });
+    const a = peer(fetch);
+    insert(a.db, "n1", long("oat "));
+    await a.client.sync();
+    insert(a.db, "n2", "short");
+    await a.client.sync();
+    expect(seen).toEqual(["gzip", null]);
+    expect(space.dump().notes).toEqual([
+      { id: "n1", title: long("oat "), done: 0 },
+      { id: "n2", title: "short", done: 0 },
+    ]);
+  });
+
+  test("a server that cannot read a gzipped push is sent it again as it is, and nothing gzipped for the rest of the run", async () => {
+    const { space, seen, fetch } = encodings({ gzip: false });
+    const a = peer(fetch);
+    insert(a.db, "n1", long("oat "));
+    await a.client.sync();
+    insert(a.db, "n2", long("rye "));
+    await a.client.sync();
+    expect(seen).toEqual(["gzip", null, null]);
+    expect(space.dump().notes!.map((note) => note.id)).toEqual(["n1", "n2"]);
+    expect(a.client.status().pending).toBe(0);
+  });
+
   test("keeps the last writes the server refused, newest first", async () => {
     const reply = (rejected: SyncResponse["rejected"]): SyncResponse => ({
       head: 0,

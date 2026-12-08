@@ -1,4 +1,20 @@
 import Foundation
+import zlib
+
+/// A push this long or longer goes up gzipped, as the TypeScript client sends it.
+let gzipMinBytes = 1024
+
+/// `data` as a gzip member: Foundation's `.zlib` is the bare deflate stream, so the header and trailer are added here.
+func gzipped(_ data: Data) -> Data? {
+    guard let deflated = try? (data as NSData).compressed(using: .zlib) as Data else { return nil }
+    let checksum = data.withUnsafeBytes { crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count)) }
+    var member = Data([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0xFF])
+    member.append(deflated)
+    for value in [UInt32(truncatingIfNeeded: checksum), UInt32(truncatingIfNeeded: data.count)] {
+        withUnsafeBytes(of: value.littleEndian) { member.append(contentsOf: $0) }
+    }
+    return member
+}
 
 enum JSONValue: Codable, Equatable, Sendable {
     case string(String)

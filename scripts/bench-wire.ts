@@ -1,6 +1,8 @@
 /**
- * Measures what each sync operation costs end to end: HTTP requests and their body bytes (raw and gzipped, since the
- * edge compresses JSON responses), live-socket bytes, and the server's SQL statements, rows returned and rows changed.
+ * Measures what each sync operation costs end to end: HTTP requests and their body bytes (as JSON and as sent: the
+ * client gzips a long push and the edge compresses JSON responses), live-socket bytes (as JSON and deflated, each
+ * message on its own, which is what a socket that negotiated permessage-deflate sends at most), and the server's SQL
+ * statements, rows returned and rows changed.
  * The rows Cloudflare bills, which count index entries, are measured under workerd by `scripts/bench-rows.ts`.
  * Two real sync clients talk to one in-process space through `handleSync` and a stub socket hub that sends what the
  * servers send: `bun scripts/bench-wire.ts [--json]`.
@@ -97,10 +99,12 @@ const food = () =>
 type Counters = {
   requests: number;
   requestBytes: number;
+  requestSent: number;
   responseBytes: number;
   responseGzip: number;
   socketMessages: number;
   socketBytes: number;
+  socketDeflated: number;
   statements: number;
   rowsReturned: number;
   rowsChanged: number;
@@ -108,10 +112,12 @@ type Counters = {
 const zero = (): Counters => ({
   requests: 0,
   requestBytes: 0,
+  requestSent: 0,
   responseBytes: 0,
   responseGzip: 0,
   socketMessages: 0,
   socketBytes: 0,
+  socketDeflated: 0,
   statements: 0,
   rowsReturned: 0,
   rowsChanged: 0,
@@ -154,6 +160,7 @@ class StubSocket extends EventTarget {
   deliver(data: string) {
     counters.socketMessages++;
     counters.socketBytes += bytes(data);
+    counters.socketDeflated += Math.min(bytes(data), Bun.deflateSync(data).length);
     this.dispatchEvent(new MessageEvent("message", { data }));
   }
   send(data: string) {
@@ -182,7 +189,10 @@ StubSocket.greeting = (reader) => space.greet(reader);
 const fetchStub = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input, init);
   counters.requests++;
-  counters.requestBytes += bytes(String(init?.body ?? ""));
+  const sent = init?.body ?? "";
+  const zipped = typeof sent === "string" ? null : new Uint8Array(sent as ArrayBuffer);
+  counters.requestBytes += zipped ? Bun.gunzipSync(zipped).length : bytes(sent as string);
+  counters.requestSent += zipped ? zipped.length : bytes(sent as string);
   const response = await handleSync(space, request);
   const body = await response.text();
   counters.responseBytes += bytes(body);
@@ -349,7 +359,20 @@ if (Bun.argv.includes("--json")) {
 } else {
   const kb = (n: number) => (n < 2048 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
   console.log(
-    ["operation", "side", "requests", "request", "response", "gzipped", "socket", "sql", "rows returned", "rows changed"].join(" | "),
+    [
+      "operation",
+      "side",
+      "requests",
+      "request",
+      "sent",
+      "response",
+      "gzipped",
+      "socket",
+      "deflated",
+      "sql",
+      "rows returned",
+      "rows changed",
+    ].join(" | "),
   );
   for (const { operation, side, cost } of results) {
     console.log(
@@ -358,9 +381,11 @@ if (Bun.argv.includes("--json")) {
         side,
         cost.requests,
         kb(cost.requestBytes),
+        kb(cost.requestSent),
         kb(cost.responseBytes),
         kb(cost.responseGzip),
         `${cost.socketMessages} msg ${kb(cost.socketBytes)}`,
+        kb(cost.socketDeflated),
         cost.statements,
         cost.rowsReturned,
         cost.rowsChanged,

@@ -2,10 +2,20 @@ import type { DurableObjectNamespace, DurableObjectState } from "@cloudflare/wor
 import { handleSync, SpaceObject } from "../../packages/cloudflare/src/index.ts";
 import { schema } from "./schema.ts";
 
-type Env = { SPACE: DurableObjectNamespace };
+type Env = { SPACE: DurableObjectNamespace; LEGACY?: string };
+
+/** The tables as the engine created them before it keyed new ones without a rowid, which a database from then keeps. */
+const LEGACY_TABLES = [
+  "CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT, kind TEXT NOT NULL DEFAULT 'note', done INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0)",
+  'CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))',
+  "CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)",
+];
 
 export class Space extends SpaceObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
+    // oxlint-disable-next-line sync-engine/no-raw-do-sql -- the bench sets up an older database before the engine opens it
+    if (env.LEGACY) for (const table of LEGACY_TABLES) ctx.storage.sql.exec(table);
     super(ctx, env, schema, {
       quota: { project: "bench", limits: { rowsRead: 1e9, rowsWritten: 1e9 } },
     });

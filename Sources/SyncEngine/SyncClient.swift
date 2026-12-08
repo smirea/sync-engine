@@ -43,6 +43,7 @@ public final class SyncClient {
     @ObservationIgnored private var running = false
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var authorized = true
+    @ObservationIgnored private var plain = false
     @ObservationIgnored private var online = true
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var chain: Task<Void, Never>?
@@ -372,8 +373,8 @@ public final class SyncClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
-        request.httpBody = try JSONEncoder().encode(body)
-        let (data, response) = try await session.data(for: request)
+        let json = try JSONEncoder().encode(body)
+        let (data, response) = try await send(json, in: request)
         let http = response as? HTTPURLResponse
         switch http?.statusCode ?? 0 {
         case 200: return try JSONDecoder().decode(SyncResponse.self, from: data)
@@ -385,6 +386,24 @@ public final class SyncClient {
             throw Refusal.status(http?.statusCode ?? 503)
         case let code: throw Refusal.status(code)
         }
+    }
+
+    /// A long push goes up gzipped. A server from before it read those answers 400 or 415: it is sent the push again
+    /// as it is, and nothing gzipped for the rest of the run once that works.
+    private func send(_ json: Data, in request: URLRequest) async throws -> (Data, URLResponse) {
+        var request = request
+        if !plain, json.count >= gzipMinBytes, let zipped = gzipped(json) {
+            var packed = request
+            packed.setValue("gzip", forHTTPHeaderField: "Content-Encoding")
+            packed.httpBody = zipped
+            let reply = try await session.data(for: packed)
+            let status = (reply.1 as? HTTPURLResponse)?.statusCode
+            guard status == 400 || status == 415 else { return reply }
+        }
+        request.httpBody = json
+        let reply = try await session.data(for: request)
+        if (reply.1 as? HTTPURLResponse)?.statusCode == 200, json.count >= gzipMinBytes { plain = true }
+        return reply
     }
 
     /// An ack above the largest seq sent means the server knows this client id with a higher sequence: the database

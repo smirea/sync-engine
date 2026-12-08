@@ -100,7 +100,7 @@ export type SpaceOptions<C = void> = {
    * a reader gets the change itself and makes no request.
    */
   onCommit?: (commit: Commit) => void;
-  /** Most bytes of a live message that carries changes; a larger one goes out as a nudge and is pulled. Default 16 KB. */
+  /** Most bytes of a live message that carries changes; a larger one goes out as a nudge and is pulled. Default 128 KB. */
   liveBytes?: number;
 };
 
@@ -275,7 +275,7 @@ export function createSpace<C = void>(
   const retention = options.retention ?? 90 * DAY;
   const compactEvery = options.compactEvery ?? DAY;
   const pageSize = options.pageSize ?? 1000;
-  const liveBytes = options.liveBytes ?? 16_384;
+  const liveBytes = options.liveBytes ?? 131_072;
   const now = options.now ?? Date.now;
   const hooks = options.hooks ?? {};
   if (!Number.isInteger(pageSize) || pageSize < 1)

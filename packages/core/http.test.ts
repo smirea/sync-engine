@@ -5,8 +5,11 @@ import {
   bearerToken,
   createSpace,
   defineSchema,
+  BodyTooLarge,
   fromTerse,
+  gzipBody,
   handleSync,
+  requestText,
   terse,
   withBearer,
   type PulledRow,
@@ -116,6 +119,33 @@ describe("handleSync", () => {
       live("a", 1),
       live("c", 3),
     ]);
+  });
+
+  const zip = async (body: string) =>
+    new Request("http://x/sync", {
+      method: "POST",
+      headers: { "content-encoding": "gzip" },
+      body: (await gzipBody(body))!,
+    });
+  const gzipped = async (body: string) => handleSync(space, await zip(body));
+
+  test("a body sent gzipped is read as the request it holds", async () => {
+    const response = await gzipped(
+      JSON.stringify({
+        protocol: 2,
+        client: "zipper",
+        cursor: 0,
+        writes: [{ seq: 1, table: "notes", id: "zipped", op: "put", values: { n: 7 } }],
+      }),
+    );
+    expect(response.status).toBe(200);
+    expect(space.dump().notes).toContainEqual({ id: "zipped", n: 7 });
+  });
+
+  test("a gzipped body that inflates past the cap is refused, however few bytes it took to send", async () => {
+    const small = await zip(" ".repeat(100_000));
+    expect((await small.clone().arrayBuffer()).byteLength).toBeLessThan(1000);
+    expect(requestText(small, 50_000)).rejects.toBeInstanceOf(BodyTooLarge);
   });
 
   test("426 for another protocol, before the shape is checked", async () => {

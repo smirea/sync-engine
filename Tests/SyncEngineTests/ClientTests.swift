@@ -32,6 +32,11 @@ struct ClientTests {
         try StubServer.received.map { try JSONDecoder().decode(SyncRequest.self, from: $0.body) }
     }
 
+    private static func inflated(_ member: Data) throws -> SyncRequest {
+        let deflated = member.dropFirst(10).dropLast(8)
+        return try JSONDecoder().decode(SyncRequest.self, from: (Data(deflated) as NSData).decompressed(using: .zlib) as Data)
+    }
+
     private static func page(head: Int, acked: Int = 0, _ rows: [PulledRow], next: After?) -> StubServer.Reply {
         StubServer.json(200, Fixture.response(head: head, acked: acked, snapshot: true, rows: rows, next: next))
     }
@@ -88,6 +93,46 @@ struct ClientTests {
         #expect(StubServer.received.count == 2)
         #expect(StubServer.received[1].headers["x-app"] == "test")
         #expect(try pool.outbox() == [])
+    }
+
+    @Test func aPushOfAKilobyteOrMoreGoesUpGzippedAndASmallerOneGoesUpAsItIs() async throws {
+        let (client, pool) = try client()
+        let long = String(repeating: "word ", count: 400)
+        StubServer.reset(StubServer.json(200, Fixture.response(head: 1, acked: 1)), StubServer.json(200, Fixture.response(head: 2, acked: 2)))
+        try await pool.write { try $0.execute(sql: "INSERT INTO notes (id, title) VALUES ('n1', ?)", arguments: [long]) }
+        await client.sync()
+        try pool.sql("INSERT INTO notes (id, title) VALUES ('n2', 'short')")
+        await client.sync()
+
+        let received = StubServer.received
+        #expect(received.map { $0.headers["Content-Encoding"] } == ["gzip", nil])
+        #expect(received[0].body.count < 200)
+        #expect(try Self.inflated(received[0].body).writes.map(\.values?["title"]) == [.string(long)])
+        #expect(try JSONDecoder().decode(SyncRequest.self, from: received[1].body).writes.map(\.id) == ["n2"])
+        #expect(try pool.outbox() == [])
+    }
+
+    @Test func aServerThatCannotReadAGzippedPushIsSentItAgainAsItIsAndNothingGzippedForTheRestOfTheRun() async throws {
+        let (client, pool) = try client()
+        let long = String(repeating: "word ", count: 400)
+        StubServer.reset(.http(400, Data()), StubServer.json(200, Fixture.response(head: 1, acked: 1)), StubServer.json(200, Fixture.response(head: 2, acked: 2)))
+        try await pool.write { try $0.execute(sql: "INSERT INTO notes (id, title) VALUES ('n1', ?)", arguments: [long]) }
+        await client.sync()
+        try await pool.write { try $0.execute(sql: "INSERT INTO notes (id, title) VALUES ('n2', ?)", arguments: [long]) }
+        await client.sync()
+
+        let received = StubServer.received
+        #expect(received.map { $0.headers["Content-Encoding"] } == ["gzip", nil, nil])
+        #expect(try JSONDecoder().decode(SyncRequest.self, from: received[1].body).writes.map(\.id) == ["n1"])
+        #expect(try JSONDecoder().decode(SyncRequest.self, from: received[2].body).writes.map(\.id) == ["n2"])
+        #expect(client.status == .idle)
+        #expect(try pool.outbox() == [])
+    }
+
+    @Test func aGzippedBodyEndsWithTheChecksumAndLengthOfWhatWentIn() throws {
+        let member = try #require(gzipped(Data("hello".utf8)))
+        #expect(Array(member.prefix(4)) == [0x1F, 0x8B, 8, 0])
+        #expect(Array(member.suffix(8)) == [0x86, 0xA6, 0x10, 0x36, 5, 0, 0, 0])
     }
 
     @Test func resetEmptiesTheTablesAndTheOutboxUnderANewClient() async throws {

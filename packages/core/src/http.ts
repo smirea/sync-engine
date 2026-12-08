@@ -43,6 +43,44 @@ export const SyncRequestSchema = z.discriminatedUnion("protocol", [
   }),
 ]);
 
+/** A push of this many bytes or more goes up gzipped: below it the gzip frame costs about what it saves. */
+export const GZIP_MIN_BYTES = 1024;
+/** The most a gzipped request may inflate to. A few bytes of gzip can hold gigabytes, and the server has 128 MB. */
+export const MAX_INFLATED_BYTES = 32 * 1024 * 1024;
+
+export class BodyTooLarge extends Error {}
+
+/** Gzips a request body where the runtime can; null where it cannot, and the body goes up as it is. */
+export async function gzipBody(text: string): Promise<ArrayBuffer | null> {
+  if (typeof CompressionStream === "undefined") return null;
+  const zipped = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+  return new Response(zipped).arrayBuffer();
+}
+
+/**
+ * A request's body as text, inflated when the client sent it gzipped (`Content-Encoding: gzip`). An app that reads
+ * the body before `handleSync`, as one that rewrites the client id does, reads it through this.
+ */
+export async function requestText(request: Request, limit = MAX_INFLATED_BYTES): Promise<string> {
+  const encoding = request.headers.get("content-encoding")?.trim().toLowerCase();
+  if (encoding !== "gzip" || !request.body) return request.text();
+  const reader = request.body.pipeThrough(new DecompressionStream("gzip")).getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > limit) {
+      await reader.cancel();
+      throw new BodyTooLarge(`body inflates past ${limit} bytes`);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 /** `context` reaches the space's hooks; an app without hooks passes nothing. */
 export async function handleSync<C = void>(
   space: Space<C>,
@@ -51,8 +89,9 @@ export async function handleSync<C = void>(
 ): Promise<Response> {
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
+    body = JSON.parse(await requestText(request));
+  } catch (error) {
+    if (error instanceof BodyTooLarge) return Response.json({ error: error.message }, { status: 413 });
     return Response.json({ error: "body is not JSON" }, { status: 400 });
   }
   if (
