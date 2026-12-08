@@ -110,7 +110,7 @@ export function defineSchema<T extends Tables>({
   return {
     tables: list,
     ddl: {
-      app: list.map(createTable),
+      app: list.map((table) => createTable(table)),
       server: SERVER_DDL,
       client: [...CLIENT_DDL, ...list.flatMap(triggers)],
     },
@@ -129,14 +129,21 @@ const columnDdl = (column: Column) =>
     ? "id TEXT PRIMARY KEY"
     : `${column.name} ${column.type}${column.notNull ? " NOT NULL" : ""}${column.default === undefined ? "" : ` DEFAULT ${literal(column.default)}`}`;
 
-const createTable = (table: Table) =>
-  `CREATE TABLE IF NOT EXISTS ${table.name} (${table.columns.map(columnDdl).join(", ")})`;
+const createTable = (table: Table, suffix = "") =>
+  `CREATE TABLE IF NOT EXISTS ${table.name} (${table.columns.map(columnDdl).join(", ")})${suffix}`;
+
+/**
+ * A server bills each row a statement writes, and an index entry is one: a rowid table keyed by text stores every
+ * row once in the table and once in the index of its key, so an insert costs two. `WITHOUT ROWID` keeps the row in
+ * the key's own tree, for one. Tables a database already has stay as they were created.
+ */
+const KEYED = " WITHOUT ROWID";
 
 const SERVER_BASE_DDL = [
-  'CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))',
+  `CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))${KEYED}`,
   "CREATE INDEX IF NOT EXISTS _changes_seq ON _changes (seq)",
-  "CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)",
-  "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)",
+  `CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)${KEYED}`,
+  `CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)${KEYED}`,
 ];
 
 const CHANGES_DELETED_AT_INDEX =
@@ -218,7 +225,7 @@ export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "cli
   for (const [index, table] of schema.tables.entries()) {
     const present = new Set(driver.exec(`PRAGMA table_info(${table.name})`).map((row) => row.name));
     if (present.size === 0) {
-      driver.exec(schema.ddl.app[index]!);
+      driver.exec(side === "server" ? createTable(table, KEYED) : schema.ddl.app[index]!);
       grown.push({ table: table.name, added: null });
       continue;
     }

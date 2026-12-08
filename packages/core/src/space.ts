@@ -213,6 +213,12 @@ function checkValues(table: Table, write: Extract<Write, { values: Values }>): C
  */
 type Echo = 0 | 1 | 2;
 const [ECHO_NONE, ECHO_SPARSE, ECHO_CURRENT] = [0, 1, 2] as const;
+
+/** The most seqs a reconnecting reader may be behind for the greeting to carry what it missed. */
+const GREETED_SEQS = 128;
+
+/** How far `_meta.head` is set ahead of the head each time the head reaches it: one row written per this many seqs. */
+const HEAD_RESERVE = 64;
 type Scope = { table: Table; only?: Values };
 type Tracked = { table: string; id: string; kind: CommitChange["kind"]; values: Values; echo: Echo };
 
@@ -268,8 +274,14 @@ export function createSpace<C = void>(
   let txHead: number | null = null;
   let txHeadStart: number | null = null;
   let txHeadDirty = false;
+  let txHeadSettled = true;
+  let txCeiling = 0;
+  let txHorizon = 0;
   let txChanges = new Map<string, Tracked>();
   let txClient: string | null = null;
+  let txLost = false;
+  /** Commits whose tracked changes cannot be trusted, so a reader is told only that the head moved. */
+  const untracked = new WeakSet<Commit>();
 
   const meta = (key: string) => {
     const row = driver.exec("SELECT value FROM _meta WHERE key = ?", [key])[0];
@@ -281,14 +293,28 @@ export function createSpace<C = void>(
   const spaceId = () =>
     String(driver.exec("SELECT value FROM _meta WHERE key = 'space'")[0]!.value);
 
+  /**
+   * The head is the highest seq in `_changes`, so a commit writes no row to say it moved. The horizon is its floor:
+   * the tombstones compaction drops may hold the highest seq, and a restore sets the horizon ahead of every cursor.
+   */
+  const storedHead = (horizon: number) =>
+    Math.max(horizon, Number(driver.exec("SELECT max(seq) AS seq FROM _changes")[0]?.seq ?? 0));
+
+  const enterHead = (ceiling: number, horizon: number): number => {
+    const head = storedHead(horizon);
+    if (txDepth > 0) {
+      txHead = head;
+      txHeadStart = head;
+      txCeiling = ceiling;
+      txHorizon = horizon;
+    }
+    return head;
+  };
+
   const readHead = (): number => {
     if (txDepth > 0 && txHead !== null) return txHead;
-    const value = meta("head");
-    if (txDepth > 0) {
-      txHead = value;
-      txHeadStart = value;
-    }
-    return value;
+    if (txDepth === 0) return storedHead(meta("horizon"));
+    return enterHead(meta("head"), meta("horizon"));
   };
 
   const nextSeq = (): number => {
@@ -296,25 +322,54 @@ export function createSpace<C = void>(
     if (txDepth > 0) {
       txHead = seq;
       txHeadDirty = true;
-    } else {
-      setMeta("head", seq);
+      txHeadSettled = false;
     }
     return seq;
   };
 
+  /**
+   * The head once the transaction's writes are in. It is read back from `_changes` because a savepoint the caller
+   * rolled back around a write takes that write's seq with it, and the head answered must be the one stored.
+   */
+  const settledHead = (): number => {
+    const head = readHead();
+    if (txDepth === 0 || txHeadSettled) return head;
+    txHeadSettled = true;
+    const stored = storedHead(txHorizon);
+    if (stored !== head) {
+      txHead = stored;
+      txChanges = new Map();
+      txLost = true;
+    }
+    return stored;
+  };
+
   function withTx<T>(fn: () => T): T {
     const outer = txDepth === 0;
+    // A nested transaction that throws is rolled back alone, so the seqs and changes it tracked go with it.
+    const entered = outer
+      ? null
+      : {
+          head: txHead,
+          dirty: txHeadDirty,
+          settled: txHeadSettled,
+          changes: new Map(txChanges),
+          client: txClient,
+        };
     let commit: Commit | null = null;
     const result = driver.transaction(() => {
       txDepth++;
       try {
         const value = fn();
-        if (outer && txHeadDirty && txHead !== null) {
-          setMeta("head", txHead);
-          if (txHeadStart !== null && txHead > txHeadStart) {
+        if (outer && txHeadDirty && txHeadStart !== null) {
+          const head = settledHead();
+          // A build from before the head was read from `_changes` takes `_meta.head` for it. Kept ahead of the head,
+          // it stays safe to roll back to: that build skips seqs, and never gives one out twice.
+          if (head > txCeiling) setMeta("head", head + HEAD_RESERVE);
+          if (head > txHeadStart) {
             commit = {
               from: txHeadStart,
-              head: txHead,
+              head,
               client: txClient,
               changes: [...txChanges.values()].map(({ table, id, kind, values }) => ({
                 table,
@@ -323,16 +378,27 @@ export function createSpace<C = void>(
                 values,
               })),
             };
+            if (txLost) untracked.add(commit);
           }
-          txHeadDirty = false;
         }
         return value;
+      } catch (error) {
+        if (entered) {
+          txHead = entered.head;
+          txHeadDirty = entered.dirty;
+          txHeadSettled = entered.settled;
+          txChanges = entered.changes;
+          txClient = entered.client;
+        }
+        throw error;
       } finally {
         txDepth--;
         if (outer) {
           txHead = null;
           txHeadStart = null;
           txHeadDirty = false;
+          txHeadSettled = true;
+          txLost = false;
           txChanges = new Map();
           txClient = null;
         }
@@ -354,13 +420,9 @@ export function createSpace<C = void>(
     if (!map.has("head") || !map.has("horizon") || !map.has("compacted_at") || !map.has("space")) {
       throw new Error("space is not migrated");
     }
-    const head = Number(map.get("head"));
-    if (txDepth > 0 && txHead === null) {
-      txHead = head;
-      txHeadStart = head;
-    }
+    const head = txHead ?? enterHead(Number(map.get("head")), Number(map.get("horizon")));
     return {
-      head: txHead ?? head,
+      head,
       horizon: Number(map.get("horizon")),
       compactedAt: Number(map.get("compacted_at")),
       space: String(map.get("space")),
@@ -500,6 +562,7 @@ export function createSpace<C = void>(
       horizon = Math.max(horizon, Number(expired));
       driver.exec("DELETE FROM _changes WHERE deleted = 1 AND deleted_at < ?", [cutoff]);
       setMeta("horizon", horizon);
+      if (txDepth > 0 && txHead !== null) txHorizon = horizon;
     }
     setMeta("compacted_at", at);
     return horizon;
@@ -680,7 +743,7 @@ export function createSpace<C = void>(
           [request.client, last],
         );
       }
-      const head = readHead();
+      const head = settledHead();
       const space = syncMeta.space;
       // A cursor counts only in the space that issued it, so one from another space would skip rows: it gets a snapshot
       // like cursor 0, from the first page, since an `after` it carries is another space's too. The client stores this
@@ -809,7 +872,7 @@ export function createSpace<C = void>(
     reader: Pick<LiveReader, "rev" | "client">,
     context: C,
   ): string | null {
-    if (reader.rev < 1) return nudge(commit.head);
+    if (reader.rev < 1 || untracked.has(commit)) return nudge(commit.head);
     if (commit.client !== null && reader.client === commit.client) return null;
     const { from, head } = commit;
     const view = hooks.view?.(context);
@@ -834,10 +897,18 @@ export function createSpace<C = void>(
   }
 
   function greet(reader: LiveReader, context: C): string {
-    const id = spaceId();
-    const head = readHead();
+    const { space: id, head, horizon } = loadSyncMeta();
     const { cursor } = reader;
-    if (reader.rev >= 1 && reader.space === id && cursor !== null && cursor > 0 && cursor < head) {
+    // A cursor from another space or below the horizon gets a snapshot, which the client asks for itself. So does one
+    // far behind: no more rows changed than seqs went by, and reading many only to find them too large to send here
+    // would read them twice.
+    const behind =
+      cursor !== null &&
+      cursor > 0 &&
+      cursor >= horizon &&
+      cursor < head &&
+      head - cursor <= GREETED_SEQS;
+    if (reader.rev >= 1 && reader.space === id && behind) {
       const response = sync(
         { protocol: 2, client: reader.client ?? "", cursor, writes: [], space: id, rev: reader.rev },
         context,
@@ -865,7 +936,7 @@ export function createSpace<C = void>(
         null,
       );
       if (atomic && rejected.length) throw new Refused(rejected);
-      return { rejected, head: readHead() };
+      return { rejected, head: settledHead() };
     };
     try {
       return withTx(run);
@@ -894,6 +965,18 @@ export function createSpace<C = void>(
         driver.exec("INSERT OR IGNORE INTO _meta (key, value) VALUES ('space', ?)", [
           crypto.randomUUID(),
         ]);
+        if (!driver.exec("SELECT 1 FROM _meta WHERE key = 'seq_head'").length) {
+          // A database from before the head was read from `_changes` stored it exactly, and a seq given out and
+          // rolled back may sit above every row. The row with the highest seq takes it, and is sent once more, so
+          // no cursor is ahead of the head.
+          const [stored, horizon] = [meta("head"), meta("horizon")];
+          const top = storedHead(0);
+          if (stored > Math.max(top, horizon)) {
+            if (top > 0) driver.exec("UPDATE _changes SET seq = ? WHERE seq = ?", [stored, top]);
+            else setMeta("horizon", stored);
+          }
+          driver.exec("INSERT INTO _meta (key, value) VALUES ('seq_head', 1)");
+        }
         options.serverMigration?.apply(driver, writer);
         driver.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('server_schema', ?)", [
           fingerprint,

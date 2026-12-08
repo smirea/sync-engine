@@ -1134,6 +1134,57 @@ describe("live changes", () => {
     expect(b.client.pending()).toBe(0);
   });
 
+  test("an atomic write refused inside a commit leaves no trace in the head or in what readers are sent", () => {
+    let armed: Space | null = null;
+    const { server, a, b, last } = live({
+      hooks: {
+        landed() {
+          const space = armed;
+          armed = null;
+          space?.write(
+            [
+              { table: "notes", id: "side", op: "put", values: { title: "never lands" } },
+              { table: "nowhere", id: "x", op: "delete" },
+            ],
+            undefined,
+            { atomic: true },
+          );
+        },
+      },
+    });
+    armed = server;
+    insert(a, "n3", "three");
+    a.sync();
+    expect(last().rows!.map((row) => row.id)).toEqual(["n3"]);
+    expect(a.client.cursor()).toBe(server.head());
+    b.client.live(last());
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(b.pull().snapshot).toBe(false);
+  });
+
+  test("a derived write the hook's own savepoint rolled back is not sent to readers, who are told to pull", () => {
+    let raw: SqlDriver | null = null;
+    const { server, serverDb, a, b, text } = live({
+      hooks: {
+        landed(_writes, _context, derived) {
+          try {
+            raw?.transaction(() => {
+              derived.put("notes", "phantom", { title: "rolled back" });
+              throw new Error("undo");
+            });
+          } catch {}
+        },
+      },
+    });
+    raw = serverDb;
+    insert(a, "n3", "three");
+    a.sync();
+    expect(JSON.parse(text()!)).toEqual({ head: server.head() });
+    expect(a.client.cursor()).toBe(server.head());
+    expect(b.pull().snapshot).toBe(false);
+    expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
   test("a change carries only the columns whose value differs, and a write that changes nothing carries no row", () => {
     const { server, last } = live();
     const reput = () =>
@@ -1684,6 +1735,82 @@ describe("space hooks", () => {
       const delta = space.sync({ protocol: 2, client: "c1", cursor: 1, writes: [] }, undefined);
       expect(delta.snapshot).toBe(false);
       expect(delta.rows.map((r) => `${r.id}:${r.deleted}`)).toEqual(["reborn:0"]);
+    });
+
+    test("the head stays where it was when the tombstone that held the highest seq is dropped", () => {
+      const driver = bunSqlite(":memory:");
+      const clock = { now: 1000 };
+      const space = createSpace(driver, schema, { now: () => clock.now, retention: 500 });
+      space.migrate();
+      const put = (id: string) =>
+        space.write(
+          [{ table: "notes", id, op: "put", values: { owner: "ann", title: id } }],
+          undefined,
+        );
+      put("n1");
+      space.write([{ table: "notes", id: "n1", op: "delete" }], undefined);
+      clock.now = 5000;
+      expect(space.compact()).toBe(2);
+      expect(space.head()).toBe(2);
+      expect(put("n2").head).toBe(3);
+      const delta = space.sync({ protocol: 2, client: "c1", cursor: 2, writes: [] }, undefined);
+      expect(delta.snapshot).toBe(false);
+      expect(delta.rows.map((row) => row.id)).toEqual(["n2"]);
+    });
+
+    test("a head stored above every seq, as a restore leaves it, is the head new changes count from", () => {
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema);
+      space.migrate();
+      const put = (id: string) =>
+        space.write(
+          [{ table: "notes", id, op: "put", values: { owner: "ann", title: id } }],
+          undefined,
+        );
+      put("n1");
+      driver.exec("UPDATE _meta SET value = 500 WHERE key IN ('head', 'horizon')");
+      expect(space.head()).toBe(500);
+      expect(put("n2").head).toBe(501);
+      expect(
+        space.sync({ protocol: 2, client: "c1", cursor: 1, writes: [] }, undefined).snapshot,
+      ).toBe(true);
+    });
+
+    test("the head a build from before derived heads reads from _meta is never behind the head", () => {
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema);
+      space.migrate();
+      const stored = () => Number(driver.exec("SELECT value FROM _meta WHERE key = 'head'")[0]!.value);
+      for (let i = 0; i < 70; i++) {
+        space.write(
+          [{ table: "notes", id: `n${i}`, op: "put", values: { owner: "ann", title: "t" } }],
+          undefined,
+        );
+        expect(stored()).toBeGreaterThanOrEqual(space.head());
+      }
+      expect(space.head()).toBe(70);
+    });
+
+    test("a database upgraded with a stored head above every seq keeps that head, and its readers their cursors", () => {
+      const driver = bunSqlite(":memory:");
+      const space = createSpace(driver, schema);
+      space.migrate();
+      space.write(
+        [{ table: "notes", id: "n1", op: "put", values: { owner: "ann", title: "a" } }],
+        undefined,
+      );
+      // What a build from before left when a seq it gave out was rolled back: the head it stored, with no row at it.
+      driver.exec("DELETE FROM _meta WHERE key = 'seq_head'");
+      driver.exec("UPDATE _meta SET value = 4 WHERE key = 'head'");
+      driver.exec("UPDATE _meta SET value = 'older build' WHERE key = 'server_schema'");
+      space.migrate();
+      expect(space.head()).toBe(4);
+      const delta = space.sync({ protocol: 2, client: "c1", cursor: 4, writes: [] }, undefined);
+      expect(delta.snapshot).toBe(false);
+      expect(delta.rows).toEqual([]);
+      const behind = space.sync({ protocol: 2, client: "c2", cursor: 1, writes: [] }, undefined);
+      expect(behind.snapshot).toBe(false);
+      expect(behind.rows.map((row) => row.id)).toEqual(["n1"]);
     });
 
     test("expired tombstones advance horizon safely even when clocks jump backwards", () => {

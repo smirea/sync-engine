@@ -47,28 +47,37 @@ function checkPlans(driver: SqlDriver, label: string, checks: QueryCheck[]) {
   }
 }
 
+/** A table created `WITHOUT ROWID` is searched by its key's own tree, one an upgraded database kept by the key's index. */
+const byKey = (table: string) =>
+  new RegExp(`SEARCH ${table} USING (?:INDEX sqlite_autoindex_${table}_1|PRIMARY KEY)`, "i");
+
 const HOT_QUERIES: QueryCheck[] = [
   {
     name: "meta lookup",
     sql: "SELECT key, value FROM _meta WHERE key IN ('head', 'horizon', 'compacted_at', 'space')",
-    mustInclude: [/SEARCH _meta USING INDEX sqlite_autoindex__meta_1/i],
+    mustInclude: [byKey("_meta")],
   },
   {
     name: "server_schema fingerprint lookup",
     sql: "SELECT value FROM _meta WHERE key = 'server_schema'",
-    mustInclude: [/SEARCH _meta USING INDEX sqlite_autoindex__meta_1/i],
+    mustInclude: [byKey("_meta")],
   },
   {
     name: "client ack lookup",
     sql: "SELECT seq FROM _clients WHERE client = ?",
     params: ["c1"],
-    mustInclude: [/SEARCH _clients USING INDEX sqlite_autoindex__clients_1/i],
+    mustInclude: [byKey("_clients")],
   },
   {
     name: "delta pull ordered by seq",
     sql: 'SELECT "table", id, deleted FROM _changes WHERE seq > ? ORDER BY seq',
     params: [10],
     mustInclude: [/SEARCH _changes USING INDEX _changes_seq/i],
+  },
+  {
+    name: "head: the highest seq",
+    sql: "SELECT max(seq) AS seq FROM _changes",
+    mustInclude: [/SEARCH _changes USING COVERING INDEX _changes_seq/i],
   },
   {
     name: "tombstone compaction max(seq)",
@@ -86,25 +95,25 @@ const HOT_QUERIES: QueryCheck[] = [
     name: "row as it was before a put or a patch",
     sql: "SELECT id, name, qty FROM items WHERE id = ?",
     params: ["a"],
-    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+    mustInclude: [byKey("items")],
   },
   {
     name: "changed-columns update",
     sql: "UPDATE items SET qty = ? WHERE id = ?",
     params: [1, "a"],
-    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+    mustInclude: [byKey("items")],
   },
   {
     name: "refresh page of an added column, ordered by id",
     sql: "SELECT id, name, qty FROM items WHERE (qty IS NOT ?) AND id > ? ORDER BY id LIMIT ?",
     params: [null, "a", 1000],
-    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+    mustInclude: [byKey("items")],
   },
   {
     name: "snapshot page ordered by id",
     sql: "SELECT id, name, qty FROM items WHERE id > ? ORDER BY id LIMIT ?",
     params: ["a", 1000],
-    mustInclude: [/SEARCH items USING INDEX sqlite_autoindex_items_1/i],
+    mustInclude: [byKey("items")],
   },
 ];
 

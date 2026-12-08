@@ -398,7 +398,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
 
   function persistStateBestEffort() {
     try {
-      rawSql.exec("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)");
+      rawSql.exec("CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID");
       rawSql.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('quota', ?)", JSON.stringify(state));
       persistedRead = state.rowsRead;
       persistedWrite = state.rowsWritten;
