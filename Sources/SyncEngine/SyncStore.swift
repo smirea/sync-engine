@@ -16,6 +16,16 @@ struct Collected: Sendable {
     var sent: Int { writes.map(\.seq).max() ?? 0 }
 }
 
+/// A patch arrived for a row this store should hold and does not, so what it holds is not what the sender assumed.
+private struct Stale: Error {}
+
+/// The local edits of one row still to be pushed. An insert or a delete holds the whole row back; column edits hold
+/// back only their columns, so the server's other columns land now instead of with the answer to the next push.
+private struct Held {
+    var whole = false
+    var columns: Set<String> = []
+}
+
 /// Each method runs inside the transaction its caller opened.
 struct SyncStore: Sendable {
     let schema: SyncSchema
@@ -36,7 +46,13 @@ struct SyncStore: Sendable {
 
     /// The generator emits the `ALTER TABLE` for a grown schema; the client only makes rerunning it harmless.
     func migrate(_ db: Database) throws {
-        let grown = try schema.tables.filter { !Set(["id"] + $0.columns).isSubset(of: try columns(of: $0.name, db)) }.map(\.name)
+        // `added` is nil for a table this migration creates.
+        let grown = try schema.tables.compactMap { table -> (table: String, added: [String]?)? in
+            let present = try columns(of: table.name, db)
+            if present.isEmpty { return (table.name, nil) }
+            let added = table.columns.filter { !present.contains($0) }
+            return added.isEmpty ? nil : (table.name, added)
+        }
         let addColumn = /^\s*ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+COLUMN\s+"?(\w+)"?/.ignoresCase()
         for statement in schema.statements {
             if let match = statement.firstMatch(of: addColumn),
@@ -61,18 +77,48 @@ struct SyncStore: Sendable {
         // server lacks: a snapshot starts over, and a refresh starts its pages over.
         let untracked = try (paging || pulling?.after != nil)
             && !Bool.fetchOne(db, sql: "SELECT (SELECT value FROM _meta WHERE key = 'seen') IS \(Self.seenFor)")!
-        if untracked, let pulling { try setRefresh(Refresh(tables: pulling.tables), db) }
+        if untracked, let pulling { try setRefresh(Refresh(tables: pulling.tables, columns: pulling.columns), db) }
         guard !grown.isEmpty || (untracked && paging) else { return }
         // Rows pulled before a table or a column existed were stored without it, and a delta resends a row only when it
-        // changes, so the grown tables are pulled whole again. A cursor that gets a full snapshot anyway, or one in
-        // progress whose earlier pages predate the growth, starts that snapshot over instead.
+        // changes, so the grown tables are pulled again. A cursor that gets a full snapshot anyway, or one in progress
+        // whose earlier pages predate the growth, starts that snapshot over instead.
         if try cursor(db) == 0 || paging {
             try db.execute(sql: "UPDATE _meta SET value = 0 WHERE key = 'cursor'")
             try db.execute(sql: "DELETE FROM _meta WHERE key IN ('after', 'snapshot_head', 'refresh')")
         } else {
-            let pending = try refresh(db)?.tables ?? []
-            try setRefresh(Refresh(tables: pending + grown.filter { !pending.contains($0) }), db)
+            // A table that only gained columns needs those columns alone, and only where a row holds another value than
+            // the default every local row just got. A created table, and one already waiting whole, come whole.
+            let pending = try refresh(db)
+            var names = pending?.tables ?? []
+            var only = pending?.columns ?? [:]
+            for (table, added) in grown {
+                let waitingWhole = names.contains(table) && only[table] == nil
+                if !names.contains(table) { names.append(table) }
+                guard let added, !waitingWhole, let defaults = try defaults(of: added, in: table, db) else {
+                    only[table] = nil
+                    continue
+                }
+                only[table, default: [:]].merge(defaults) { $1 }
+            }
+            try setRefresh(Refresh(tables: names, columns: only.isEmpty ? nil : only), db)
         }
+    }
+
+    /// The value `ALTER TABLE ... ADD COLUMN` gave each column in the rows the table already held, nil when one cannot
+    /// travel as JSON.
+    private func defaults(of added: [String], in table: String, _ db: Database) throws -> [String: JSONValue]? {
+        var defaults: [String: JSONValue] = [:]
+        for column in added {
+            let expression = try String.fetchOne(db, sql: "SELECT dflt_value FROM pragma_table_info(?) WHERE name = ?", arguments: [table, column])
+            guard let expression else {
+                defaults[column] = .null
+                continue
+            }
+            // SQLite takes only a constant as the default of an added column, so evaluating it again gives what the rows got.
+            guard let value = JSONValue(try DatabaseValue.fetchOne(db, sql: "SELECT \(expression)")!) else { return nil }
+            defaults[column] = value
+        }
+        return defaults
     }
 
     /// Empties every app table and the outbox, with `applying` set so nothing is captured, then mints a new client id at
@@ -119,7 +165,7 @@ struct SyncStore: Sendable {
         return SnapshotProgress(after: try JSONDecoder().decode(After.self, from: Data(after.utf8)), head: head)
     }
 
-    /// The tables the schema grew that are still to be pulled whole, else nil.
+    /// The tables the schema grew that are still to be pulled again, else nil.
     func refresh(_ db: Database) throws -> Refresh? {
         try meta("refresh", db).map { try JSONDecoder().decode(Refresh.self, from: Data($0.utf8)) }
     }
@@ -175,27 +221,83 @@ struct SyncStore: Sendable {
         guard let row = try Row.fetchOne(db, sql: "SELECT * FROM \"\(table)\" WHERE id = ?", arguments: [id]) else { return nil }
         var values: [String: JSONValue] = [:]
         for column in known.columns where column != "id" {
-            let stored: DatabaseValue = row[column]
-            values[column] = switch stored.storage {
-            case .null: .null
-            case let .int64(integer): .integer(integer)
-            case let .double(double): .double(double)
-            case let .string(text): .string(text)
-            case .blob: throw SyncSchemaError(description: "\(table).\(column) holds a blob; sync carries text, integer and real only")
+            guard let value = JSONValue(row[column] as DatabaseValue) else {
+                throw SyncSchemaError(description: "\(table).\(column) holds a blob; sync carries text, integer and real only")
             }
+            values[column] = value
         }
         return values
     }
 
+    private func held(_ db: Database) throws -> [String: Held] {
+        var pending: [String: Held] = [:]
+        for row in try Row.fetchAll(db, sql: "SELECT \"table\", id, op, col FROM _outbox") {
+            let key = Self.key(row["table"], row["id"])
+            if row["op"] == "update", let column: String = row["col"] {
+                pending[key, default: Held()].columns.insert(column)
+            } else {
+                pending[key, default: Held()].whole = true
+            }
+        }
+        return pending
+    }
+
+    private static func key(_ table: String, _ id: String) -> String { "\(table)\u{0}\(id)" }
+
+    /// Writes the columns that differ and answers whether the row is there, changed or not.
+    private func update(_ table: String, id: String, _ values: [(String, JSONValue)], _ db: Database) throws -> Bool {
+        if !values.isEmpty {
+            let quoted = values.map { "\"\($0.0)\"" }
+            let marks = Array(repeating: "?", count: values.count).joined(separator: ", ")
+            let stored = values.map(\.1.databaseValue)
+            try db.execute(
+                sql: "UPDATE \"\(table)\" SET \(quoted.map { "\($0) = ?" }.joined(separator: ", ")) WHERE id = ? AND (\(quoted.joined(separator: ", "))) IS NOT (\(marks))",
+                arguments: StatementArguments(stored + [id.databaseValue] + stored)
+            )
+            if db.changesCount > 0 { return true }
+        }
+        return try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM \"\(table)\" WHERE id = ?)", arguments: [id])!
+    }
+
+    /// Applies the changes a live socket carried when they start at this store's cursor. Answers false, having
+    /// written nothing, when they do not fit, so the caller pulls instead.
+    func live(_ message: LiveMessage, _ db: Database) throws -> Bool {
+        guard let from = message.from, message.head >= from, try cursor(db) == from else { return false }
+        // A store that never synced holds no space, so no cursor of its own to compare `from` with.
+        let space = try meta("space", db) ?? ""
+        guard !space.isEmpty, message.space ?? space == space else { return false }
+        guard try snapshot(db) == nil, try refresh(db) == nil else { return false }
+        let response = SyncResponse(
+            head: message.head, acked: 0, rejected: [], snapshot: false, rows: message.rows ?? [], next: nil, patches: message.patches
+        )
+        var applied = true
+        try db.inSavepoint {
+            do {
+                try apply(response, acked: 0, strict: true, db)
+                return .commit
+            } catch is Stale {
+                applied = false
+                return .rollback
+            }
+        }
+        return applied
+    }
+
     /// `acked` defaults to the response's; the client raises it to `Collected.highest` so dropped groups clear too.
-    /// Answers whether the sync needs another request before it is done.
+    /// Answers whether the sync needs another request before it is done. `strict` throws `Stale` for a patch whose row
+    /// is missing with nothing pending for it.
     @discardableResult
-    func apply(_ response: SyncResponse, acked: Int? = nil, _ db: Database) throws -> Bool {
+    func apply(_ response: SyncResponse, acked: Int? = nil, strict: Bool = false, _ db: Database) throws -> Bool {
         let acked = acked ?? response.acked
-        try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 1)")
+        let patches = response.patches ?? []
+        // An answer that changes no row writes nothing but what it moves: no trigger guard, and no `seen` below.
+        let writes = !response.rows.isEmpty || !patches.isEmpty || (response.snapshot && response.next == nil)
+        if writes { try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 1)") }
         // The server answers another space's cursor with a full snapshot from its first page, so pages fetched before and
         // a refresh under way belong to the old space.
+        var moved = false
         if let space = response.space, space != (try meta("space", db) ?? "") {
+            moved = true
             try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('space', ?)", arguments: [space])
             try db.execute(sql: "DELETE FROM _meta WHERE key IN ('after', 'snapshot_head', 'refresh')")
         }
@@ -214,34 +316,46 @@ struct SyncStore: Sendable {
             // first page landed before any page was read, so the snapshot itself is the verdict.
             try db.execute(sql: "INSERT OR IGNORE INTO _seen (\"table\", id) SELECT \"table\", id FROM _outbox WHERE seq <= ?", arguments: [acked])
         }
-        try db.execute(sql: "DELETE FROM _outbox WHERE seq <= ?", arguments: [acked])
+        if acked > 0 { try db.execute(sql: "DELETE FROM _outbox WHERE seq <= ?", arguments: [acked]) }
+        let pending = writes ? try held(db) : [:]
         for row in response.rows {
             guard let known = tables[row.table] else { continue }
-            let pending = try Bool.fetchOne(
-                db, sql: "SELECT EXISTS (SELECT 1 FROM _outbox WHERE \"table\" = ? AND id = ?)", arguments: [row.table, row.id]
-            )!
-            if pending { continue }
+            let mine = pending[Self.key(row.table, row.id)]
+            // A tombstone waits behind any pending edit: the push of that edit answers with it.
+            if let mine, mine.whole || row.deleted != 0 { continue }
             if row.deleted != 0 {
                 try db.execute(sql: "DELETE FROM \"\(row.table)\" WHERE id = ?", arguments: [row.id])
                 continue
             }
             guard let values = row.values else { throw SyncSchemaError(description: "\(row.table) \(row.id): a live row without values") }
-            let columns = known.columns.filter { values[$0] != nil }
-            let names = (["id"] + columns).map { "\"\($0)\"" }.joined(separator: ", ")
-            let marks = Array(repeating: "?", count: columns.count + 1).joined(separator: ", ")
-            let quoted = columns.map { "\"\($0)\"" }
-            let excluded = quoted.map { "excluded.\($0)" }
-            // An unchanged row is not rewritten, so the update hook and every GRDB observation of the table stay quiet.
-            let update = columns.isEmpty ? "NOTHING" : "UPDATE SET " + zip(quoted, excluded).map { "\($0) = \($1)" }.joined(separator: ", ")
-                + " WHERE (\(quoted.joined(separator: ", "))) IS NOT (\(excluded.joined(separator: ", ")))"
-            let arguments: [DatabaseValueConvertible?] = [row.id] + columns.map { values[$0]!.databaseValue }
-            try db.execute(
-                sql: "INSERT INTO \"\(row.table)\" (\(names)) VALUES (\(marks)) ON CONFLICT (id) DO \(update)",
-                arguments: StatementArguments(arguments)
-            )
+            let columns = known.columns.filter { values[$0] != nil && mine?.columns.contains($0) != true }
+            if mine != nil {
+                _ = try update(row.table, id: row.id, columns.map { ($0, values[$0]!) }, db)
+            } else {
+                let names = (["id"] + columns).map { "\"\($0)\"" }.joined(separator: ", ")
+                let marks = Array(repeating: "?", count: columns.count + 1).joined(separator: ", ")
+                let quoted = columns.map { "\"\($0)\"" }
+                let excluded = quoted.map { "excluded.\($0)" }
+                // An unchanged row is not rewritten, so the update hook and every GRDB observation of the table stay quiet.
+                let update = columns.isEmpty ? "NOTHING" : "UPDATE SET " + zip(quoted, excluded).map { "\($0) = \($1)" }.joined(separator: ", ")
+                    + " WHERE (\(quoted.joined(separator: ", "))) IS NOT (\(excluded.joined(separator: ", ")))"
+                let arguments: [DatabaseValueConvertible?] = [row.id] + columns.map { values[$0]!.databaseValue }
+                try db.execute(
+                    sql: "INSERT INTO \"\(row.table)\" (\(names)) VALUES (\(marks)) ON CONFLICT (id) DO \(update)",
+                    arguments: StatementArguments(arguments)
+                )
+            }
             if response.snapshot {
                 try db.execute(sql: "INSERT OR IGNORE INTO _seen (\"table\", id) VALUES (?, ?)", arguments: [row.table, row.id])
             }
+        }
+        for patch in patches {
+            guard let known = tables[patch.table] else { continue }
+            let mine = pending[Self.key(patch.table, patch.id)]
+            if mine?.whole == true { continue }
+            let columns = known.columns.filter { patch.values[$0] != nil && mine?.columns.contains($0) != true }
+            let there = try update(patch.table, id: patch.id, columns.map { ($0, patch.values[$0]!) }, db)
+            if strict, !there, mine == nil { throw Stale() }
         }
         if response.snapshot, response.next == nil {
             // The snapshot is whole: what it did not hold is gone from the server. Rows are never emptied first, so a
@@ -261,7 +375,7 @@ struct SyncStore: Sendable {
         if let pulled = response.tables, scoped {
             // The cursor stays: the delta from it follows the last page and brings what changed while paging.
             if let next = response.next {
-                try setRefresh(Refresh(tables: refreshing?.tables ?? pulled, after: next), db)
+                try setRefresh(Refresh(tables: refreshing?.tables ?? pulled, after: next, columns: refreshing?.columns), db)
             } else {
                 try db.execute(sql: "DELETE FROM _meta WHERE key = 'refresh'")
             }
@@ -280,17 +394,34 @@ struct SyncStore: Sendable {
             more = true
         } else {
             // The first page's head: rows that changed while later pages were fetched come with the next delta.
-            try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('cursor', ?)", arguments: [progress?.head ?? response.head])
-            try db.execute(sql: "DELETE FROM _meta WHERE key IN ('after', 'snapshot_head')")
+            let ended = progress?.head ?? response.head
+            if try cursor(db) != ended {
+                try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('cursor', ?)", arguments: [ended])
+            }
+            if progress != nil { try db.execute(sql: "DELETE FROM _meta WHERE key IN ('after', 'snapshot_head')") }
             more = false
         }
-        try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', \(Self.seenFor))")
-        try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 0)")
+        // `seen` is read only while a snapshot or a refresh is in progress, so a plain delta leaves it alone.
+        if response.snapshot || moved || progress != nil || refreshing != nil {
+            try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', \(Self.seenFor))")
+        }
+        if writes { try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 0)") }
         return more
     }
 }
 
 extension JSONValue {
+    /// Nil for a blob, which sync does not carry.
+    init?(_ stored: DatabaseValue) {
+        switch stored.storage {
+        case .null: self = .null
+        case let .int64(integer): self = .integer(integer)
+        case let .double(double): self = .double(double)
+        case let .string(text): self = .string(text)
+        case .blob: return nil
+        }
+    }
+
     var databaseValue: DatabaseValue {
         switch self {
         case let .string(text): text.databaseValue

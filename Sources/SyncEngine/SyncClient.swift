@@ -39,6 +39,7 @@ public final class SyncClient {
     @ObservationIgnored private var outbox: AnyDatabaseCancellable?
     @ObservationIgnored private var highestOutboxSeq = 0
     @ObservationIgnored private var liveHead = 0
+    @ObservationIgnored private var liveWaiting = 0
     @ObservationIgnored private var running = false
     @ObservationIgnored private var foreground = true
     @ObservationIgnored private var authorized = true
@@ -277,15 +278,19 @@ public final class SyncClient {
                     return
                 }
                 let acked = response.acked >= collected.sent ? max(response.acked, collected.highest) : response.acked
-                let (more, applied, appliedSpace, paging, refreshing) = try await database.write { db in
+                let (more, applied, appliedSpace, paging, refreshing, unsent) = try await database.write { db in
                     (
                         try store.apply(response, acked: acked, db),
                         try store.cursor(db),
                         try store.meta("space", db) ?? "",
                         try store.snapshot(db) != nil,
-                        try store.refresh(db) != nil
+                        try store.refresh(db) != nil,
+                        try Int.fetchOne(db, sql: "SELECT count(*) FROM _outbox") ?? 0
                     )
                 }
+                // The observation reports the same count a moment later, after whatever waits on this sync has
+                // already decided from it whether another one is needed.
+                pending = unsent
                 let refused = response.rejected.map { SyncRejection(table: $0.table, id: $0.id, reason: $0.reason) }
                 if !refused.isEmpty { rejected = Array((refused + rejected).prefix(20)) }
                 snapshotRows = paging ? (snapshotRows ?? 0) + response.rows.count : nil
@@ -497,9 +502,21 @@ public final class SyncClient {
         }
     }
 
+    /// What the server needs to send changes instead of nudges: the revision, the client id so this client's own
+    /// writes are not sent back to it, and the cursor so the greeting brings what was missed. With something to push or
+    /// to pull the client syncs anyway, and that response brings it.
+    var liveQuery: [URLQueryItem] {
+        var query = [URLQueryItem(name: "rev", value: "1"), URLQueryItem(name: "client", value: clientID)]
+        if !needsLocalSync {
+            query += [URLQueryItem(name: "cursor", value: String(head)), URLQueryItem(name: "space", value: spaceID)]
+        }
+        return query
+    }
+
     private func openSocket() -> URLSessionWebSocketTask {
         var components = URLComponents(url: endpoint.appending(path: "live"), resolvingAgainstBaseURL: false)!
         components.scheme = components.scheme == "http" ? "ws" : "wss"
+        components.queryItems = liveQuery
         var request = URLRequest(url: components.url!)
         if let token = token() { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         let task = session.webSocketTask(with: request)
@@ -517,42 +534,49 @@ public final class SyncClient {
         onOpen: @escaping @Sendable () async -> Void,
         onMessage: @escaping @Sendable (LiveMessage) async -> Void
     ) async -> Bool {
-        var connected = false
+        let connected = OSAllocatedUnfairLock(initialState: false)
+        let opened: @Sendable () async -> Void = {
+            let first = connected.withLock { connected in
+                defer { connected = true }
+                return !connected
+            }
+            if first { await onOpen() }
+        }
+        // URLSession hands over a pong only once the frames ahead of it were received, and the server's greeting is
+        // ahead of the first one, so the first ping never waits in front of the receive loop.
         let pinger = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: pingInterval)
-                guard !Task.isCancelled else { return }
                 do {
                     try await socket.ping()
                 } catch {
                     socket.cancel(with: .goingAway, reason: nil)
                     return
                 }
+                await opened()
+                try? await Task.sleep(for: pingInterval)
             }
         }
         defer { pinger.cancel() }
         do {
-            try await socket.ping()
-            connected = true
-            await onOpen()
             while true {
                 let data = switch try await socket.receive() {
                 case let .string(text): Data(text.utf8)
                 case let .data(data): data
                 @unknown default: Data()
                 }
-                connected = true
+                await opened()
                 if let message = try? JSONDecoder().decode(LiveMessage.self, from: data) { await onMessage(message) }
             }
         } catch {
-            return connected
+            return connected.withLock { $0 }
         }
     }
 
     func socketOpened() {
         openSync?.cancel()
         openSync = nil
-        if needsLocalSync {
+        // A sync in flight already pushes and pulls, and the greeting says whether anything came after it.
+        if needsLocalSync, status != .syncing {
             schedule(after: .zero)
             return
         }
@@ -565,9 +589,51 @@ public final class SyncClient {
         }
     }
 
-    /// The server tells the writer too, usually before its own response is applied, so a head seen during a sync is
-    /// checked again after that sync instead of pulled at once.
-    func received(message: LiveMessage) {
+    /// Changes that start at the cursor are applied without a request. They take their turn behind a sync in flight,
+    /// which often ends where they start, and so does a greeting, which that sync may already have answered. Anything
+    /// that does not fit is pulled. Answers the task a message waits in, nil for one handled at once.
+    @discardableResult
+    func received(message: LiveMessage) -> Task<Void, Never>? {
+        if message.space != nil {
+            openSync?.cancel()
+            openSync = nil
+        }
+        let waits = message.from != nil ? liveWaiting < Self.liveWaitingKept : message.space != nil && status == .syncing
+        guard waits else {
+            receivedHead(message)
+            return nil
+        }
+        liveWaiting += 1
+        let previous = chain
+        let task = Task { [weak self] in
+            await previous?.value
+            await self?.settle(message)
+        }
+        chain = task
+        return task
+    }
+
+    private static let liveWaitingKept = 32
+
+    private func settle(_ message: LiveMessage) async {
+        liveWaiting -= 1
+        if message.from != nil {
+            let store = store
+            let cursor = try? await database.write { db in try store.live(message, db) ? try store.cursor(db) : nil }
+            if let cursor {
+                head = cursor
+                liveHead = max(liveHead, cursor)
+                lastSyncAt = .now
+                return
+            }
+        }
+        receivedHead(message, waited: true)
+    }
+
+    /// An older server tells the writer too, usually before its own response is applied, so a head seen during a sync
+    /// is checked again after that sync instead of pulled at once. A message that `waited` behind a sync is older than
+    /// what that sync brought, so a head below the cursor says nothing about the server.
+    private func receivedHead(_ message: LiveMessage, waited: Bool = false) {
         if let space = message.space {
             openSync?.cancel()
             openSync = nil
@@ -577,7 +643,7 @@ public final class SyncClient {
                 return
             }
             if message.head == head && !needsLocalSync { return }
-            if message.head < head {
+            if message.head < head, !waited {
                 liveHead = 0
                 schedule(after: .zero)
                 return

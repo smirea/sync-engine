@@ -315,8 +315,16 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         touched.clear();
         for (const listener of listeners) listener(tables);
       }
-      // Changes that arrived over the socket while this sync ran often start where it ended.
-      for (const message of deferred.splice(0)) applyLive(message);
+      // Changes that arrived over the socket while this sync ran often start where it ended, and a greeting that
+      // did is older than what this sync brought, so only another space or a later head is news.
+      for (const message of deferred.splice(0)) {
+        if (message.from !== undefined && applyLive(message)) continue;
+        if (message.space === undefined) continue;
+        if (message.space !== core.space()) {
+          liveHead = 0;
+          background();
+        } else if (message.head > liveHead) liveHead = message.head;
+      }
       if (live && liveHead > core.cursor() && !unauthorized && activeCooldown() === null) {
         background();
       }
@@ -355,12 +363,14 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
 
   function received(state: Live, message: LiveMessage) {
     if (message.space !== undefined) clearOpenSync(state);
-    if (message.from !== undefined) {
-      if (run.kind !== "idle") {
-        if (deferred.length < DEFERRED_KEPT) deferred.push(message);
-        else deferred = [];
-      } else if (applyLive(message)) return;
+    if (run.kind !== "idle" && (message.from !== undefined || message.space !== undefined)) {
+      if (deferred.length < DEFERRED_KEPT) deferred.push(message);
+      else deferred = [];
+      // The sync in flight may already answer a greeting, so it is read when that sync settles.
+      if (message.space === undefined) receivedHead(state, message.head, undefined);
+      return;
     }
+    if (message.from !== undefined && applyLive(message)) return;
     receivedHead(state, message.head, message.space);
   }
 
@@ -483,7 +493,8 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       clearDisconnectedPull(state);
       clearProbe(state);
       clearOpenSync(state);
-      if (needsLocalSync()) {
+      // A sync in flight already pushes and pulls, and the greeting says whether anything came after it.
+      if (needsLocalSync() && run.kind === "idle") {
         background();
       } else {
         // Servers greet with `{ head, space }` right on accept; fall back to a pull for older servers.

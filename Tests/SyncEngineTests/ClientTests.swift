@@ -318,6 +318,24 @@ struct ClientTests {
         }
     }
 
+    @Test func changesOnTheLiveSocketAreAppliedWithoutARequestOnlyWhenTheyStartAtTheCursor() async throws {
+        let (client, pool) = try client()
+        #expect(client.liveQuery.map(\.name) == ["rev", "client"])
+        StubServer.reset(StubServer.json(200, Fixture.response(head: 5, rows: [Fixture.note("n1", title: "a")], space: "space-a")))
+        await client.sync()
+        #expect(client.liveQuery.map { "\($0.name)=\($0.value ?? "")" }.dropFirst(2) == ["cursor=5", "space=space-a"])
+
+        await client.received(message: LiveMessage(head: 6, from: 5, rows: [Fixture.note("n2", title: "b")], patches: [Fixture.stars("n1", 3)]))?.value
+        #expect(StubServer.received.count == 1)
+        #expect(try pool.strings("SELECT id || ':' || stars FROM notes ORDER BY id") == ["n1:3", "n2:0"])
+        #expect(client.head == 6)
+        #expect(!client.hasScheduledSync)
+
+        await client.received(message: LiveMessage(head: 9, from: 8, rows: [Fixture.note("n3", title: "c")]))?.value
+        #expect(try pool.strings("SELECT id FROM notes ORDER BY id") == ["n1", "n2"])
+        #expect(client.head == 6)
+    }
+
     @Test func aLiveGreetingMatchingHeadAndSpaceSkipsPullWhileNewerHeadOrSpacePulls() async throws {
         let (client, _) = try client()
         StubServer.reset(StubServer.json(200, Fixture.response(head: 5, rows: [], space: "space-a")))

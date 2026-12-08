@@ -1,3 +1,4 @@
+import Foundation
 import GRDB
 import Synchronization
 import Testing
@@ -40,18 +41,20 @@ import Testing
         return (pool, store)
     }
 
-    @Test func aGrownSchemaKeepsItsCursorAndAsksOnlyForTheGrownTablesSoValuesSetBeforeTheUpgradeArrive() throws {
+    private static let starsOnly = ["notes": ["stars": JSONValue.integer(0)]]
+
+    @Test func aSchemaThatGainedAColumnKeepsItsCursorAndAsksOnlyForTheRowsWhereThatColumnHoldsAnotherValueThanItsDefault() throws {
         let (pool, store) = try grown()
         #expect(try pool.read { try store.cursor($0) } == 4)
         let request = try pool.read { try store.request(client: "c", writes: [], $0) }
-        #expect(request.refresh == Refresh(tables: ["notes"]))
+        #expect(request.refresh == Refresh(tables: ["notes"], columns: Self.starsOnly))
         #expect(request.cursor == 4)
 
-        let first = Fixture.response(head: 9, snapshot: true, rows: [Fixture.note("n1", title: "a", stars: 3)], next: After(table: "notes", id: "n1"), tables: ["notes"])
+        let first = Fixture.response(head: 9, snapshot: true, next: After(table: "notes", id: "n1"), tables: [], patches: [Fixture.stars("n1", 3)])
         #expect(try pool.apply(first, store) == true)
-        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.refresh == Refresh(tables: ["notes"], after: After(table: "notes", id: "n1")))
-        #expect(try pool.apply(Fixture.response(head: 9, snapshot: true, rows: [Fixture.note("n2", title: "b", stars: 5)], tables: ["notes"]), store) == true)
-        #expect(try pool.strings("SELECT id || ':' || stars FROM notes ORDER BY id") == ["n1:3", "n2:5"])
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.refresh == Refresh(tables: ["notes"], after: After(table: "notes", id: "n1"), columns: Self.starsOnly))
+        #expect(try pool.apply(Fixture.response(head: 9, snapshot: true, tables: []), store) == true)
+        #expect(try pool.strings("SELECT id || ':' || title || ':' || stars FROM notes ORDER BY id") == ["n1:a:3", "n2:b:0"])
 
         let delta = try pool.read { try store.request(client: "c", writes: [], $0) }
         #expect(delta.refresh == nil)
@@ -61,6 +64,22 @@ import Testing
 
         try pool.write { try store.migrate($0) }
         #expect(try pool.read { try store.refresh($0) } == nil)
+    }
+
+    @Test func aTableTheSchemaCreatedIsAskedForWholeBesideTheColumnsAnotherGained() throws {
+        let pool = try Fixture.pool()
+        let notes = SyncTable(name: "notes", columns: ["title", "body"])
+        var statements = Fixture.schema.statements.filter { !$0.contains("tags") && !$0.contains("_ob_u_notes_stars") }
+        statements[0] = "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT)"
+        let old = SyncStore(schema: SyncSchema(tables: [notes], statements: statements))
+        try pool.write { try old.migrate($0) }
+        try pool.apply(Fixture.response(head: 4, rows: [Fixture.note("n1", title: "a")], space: "s"), old)
+
+        statements = Fixture.schema.statements
+        statements.insert("ALTER TABLE notes ADD COLUMN stars INTEGER NOT NULL DEFAULT 0", at: 1)
+        let store = SyncStore(schema: SyncSchema(tables: Fixture.schema.tables, statements: statements))
+        try pool.write { try store.migrate($0) }
+        #expect(try pool.read { try store.refresh($0) } == Refresh(tables: ["notes", "tags"], columns: Self.starsOnly))
     }
 
     @Test func theLastPageOfARefreshRemovesTheRowsItsTablesNoLongerHoldAndLeavesEveryOtherTableAlone() throws {
@@ -125,7 +144,7 @@ import Testing
         try pool.sql("UPDATE _meta SET value = 7 WHERE key = 'cursor'")
 
         try pool.write { try store.migrate($0) }
-        #expect(try pool.read { try store.refresh($0) } == Refresh(tables: ["notes"]))
+        #expect(try pool.read { try store.refresh($0) } == Refresh(tables: ["notes"], columns: Self.starsOnly))
     }
 
     @Test func aSnapshotOfRowsTheStoreAlreadyHoldsFiresNoObservationOnAnyPage() throws {
@@ -279,6 +298,54 @@ import Testing
         #expect(try pool.strings("SELECT id || ':' || title FROM notes ORDER BY id") == ["n1:server 1", "n2:local 2"])
         #expect(try pool.outbox() == [OutboxRow(seq: 2, table: "notes", id: "n2", op: "insert", col: nil)])
         #expect(try pool.int("SELECT value FROM _meta WHERE key = 'cursor'") == 7)
+    }
+
+    @Test func aPulledRowWithAPendingColumnEditLandsItsOtherColumnsAndKeepsTheEditPending() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 1, rows: [Fixture.note("n1", title: "a", body: "b", stars: 1)]), store)
+        try pool.sql("UPDATE notes SET title = 'mine' WHERE id = 'n1'")
+        try pool.apply(Fixture.response(head: 2, rows: [Fixture.note("n1", title: "theirs", body: "new", stars: 5), Fixture.tombstone("notes", "n1")]), store)
+        #expect(try pool.strings("SELECT title || ':' || body || ':' || stars FROM notes") == ["mine:new:5"])
+        #expect(try pool.read { try store.collect($0) }.writes == [SyncWrite(seq: 1, table: "notes", id: "n1", op: .patch, values: ["title": .string("mine")])])
+    }
+
+    @Test func aPatchChangesOnlyTheColumnsItNamesAndNoColumnWithAPendingEdit() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 1, rows: [Fixture.note("n1", title: "a", body: "b", stars: 1), Fixture.note("n2", title: "c", stars: 1)]), store)
+        try pool.sql("UPDATE notes SET stars = 9 WHERE id = 'n2'")
+        let patches = [
+            PatchedRow(table: "notes", id: "n1", values: ["stars": .integer(4)]),
+            PatchedRow(table: "notes", id: "n2", values: ["title": .string("d"), "stars": .integer(4)]),
+        ]
+        try pool.apply(Fixture.response(head: 2, patches: patches), store)
+        #expect(try pool.strings("SELECT id || ':' || title || ':' || coalesce(body, '-') || ':' || stars FROM notes ORDER BY id") == ["n1:a:b:4", "n2:d:-:9"])
+        #expect(try pool.outbox().map(\.col) == ["stars"])
+    }
+
+    @Test func liveChangesThatStartAtTheCursorAreAppliedAndAnyOthersAreRefusedWithNothingWritten() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 5, rows: [Fixture.note("n1", title: "a")], space: "s"), store)
+        let live = { (message: LiveMessage) in try pool.write { try store.live(message, $0) } }
+
+        #expect(try live(LiveMessage(head: 6, from: 5, rows: [Fixture.note("n2", title: "b")], patches: [Fixture.stars("n1", 2)])) == true)
+        #expect(try pool.strings("SELECT id || ':' || stars FROM notes ORDER BY id") == ["n1:2", "n2:0"])
+        #expect(try pool.read { try store.cursor($0) } == 6)
+        #expect(try pool.outbox() == [])
+
+        #expect(try live(LiveMessage(head: 9, from: 8, rows: [Fixture.note("n3", title: "c")])) == false)
+        #expect(try live(LiveMessage(head: 7, space: "other", from: 6, rows: [Fixture.note("n3", title: "c")])) == false)
+        #expect(try live(LiveMessage(head: 7)) == false)
+        // A patch for a row this store lacks: it is not where the sender took it to be, so the row before it stays out too.
+        #expect(try live(LiveMessage(head: 7, from: 6, rows: [Fixture.note("n3", title: "c")], patches: [Fixture.stars("gone", 1)])) == false)
+        #expect(try pool.strings("SELECT id FROM notes ORDER BY id") == ["n1", "n2"])
+        #expect(try pool.read { try store.cursor($0) } == 6)
+    }
+
+    @Test func aResponseThatLeavesOutWhatHoldsNoNewsReadsAsTheWholeResponse() throws {
+        let terse = try JSONDecoder().decode(SyncResponse.self, from: Data(#"{"head":5,"acked":2,"rejected":[]}"#.utf8))
+        #expect(terse == Fixture.response(head: 5, acked: 2))
+        let whole = try JSONDecoder().decode(SyncResponse.self, from: JSONEncoder().encode(Fixture.response(head: 5, acked: 2, space: "s")))
+        #expect(whole == Fixture.response(head: 5, acked: 2, space: "s"))
     }
 
     @Test func anUnchangedPulledRowIsNotRewrittenAndAChangedOneIs() throws {

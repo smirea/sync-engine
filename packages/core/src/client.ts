@@ -320,6 +320,7 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
 
   function live(message: LiveMessage): Set<string> | null {
     if (message.from === undefined || message.from !== Number(meta("cursor"))) return null;
+    if (message.head < message.from) return null;
     // A client that never synced holds no space, so no cursor of its own to compare `from` with.
     const space = String(meta("space") ?? "");
     if (!space || (message.space !== undefined && message.space !== space)) return null;

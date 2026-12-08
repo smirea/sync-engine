@@ -63,8 +63,12 @@ enum Fixture {
         PulledRow(table: table, id: id, deleted: 1, values: nil)
     }
 
-    static func response(head: Int, acked: Int = 0, snapshot: Bool = false, rows: [PulledRow] = [], rejected: [RejectedWrite] = [], next: After? = nil, space: String? = nil, tables: [String]? = nil) -> SyncResponse {
-        SyncResponse(head: head, acked: acked, rejected: rejected, snapshot: snapshot, rows: rows, next: next, space: space, tables: tables)
+    static func response(head: Int, acked: Int = 0, snapshot: Bool = false, rows: [PulledRow] = [], rejected: [RejectedWrite] = [], next: After? = nil, space: String? = nil, tables: [String]? = nil, patches: [PatchedRow]? = nil) -> SyncResponse {
+        SyncResponse(head: head, acked: acked, rejected: rejected, snapshot: snapshot, rows: rows, next: next, space: space, tables: tables, patches: patches)
+    }
+
+    static func stars(_ id: String, _ stars: Int64) -> PatchedRow {
+        PatchedRow(table: "notes", id: id, values: ["stars": .integer(stars)])
     }
 }
 

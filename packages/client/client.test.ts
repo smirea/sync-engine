@@ -713,6 +713,33 @@ describe("createSyncClient", () => {
     expect(requests).toBe(2);
   });
 
+  test("a socket that opens and greets during a sync starts no request for what that sync brings", async () => {
+    const { fetch, space } = server();
+    const socket = sockets();
+    let requests = 0;
+    const gate = Promise.withResolvers<void>();
+    const gated = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      const response = await fetch(input, init);
+      await gate.promise;
+      return response;
+    }) as typeof fetch;
+    const a = peer(fetch);
+    insert(a.db, "n1", "one");
+    await a.client.sync();
+    const b = peer(gated, { WebSocket: socket.Socket });
+    b.client.start();
+    const first = b.client.sync();
+    socket.created[0]!.open();
+    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    gate.resolve();
+    await first;
+    expect(b.rows()).toEqual(a.rows());
+    // An explicit sync runs behind anything the socket queued, so it is the second request only if nothing was.
+    await b.client.sync();
+    expect(requests).toBe(2);
+  });
+
   test("wake probes an open up-to-date socket with a ping instead of firing an HTTP pull", async () => {
     jest.useFakeTimers();
     const { fetch, space } = server();

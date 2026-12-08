@@ -46,10 +46,13 @@ struct After: Codable, Equatable, Sendable {
     let id: String
 }
 
-/// The tables to pull whole again after the schema grew them, and where the next page of them starts.
+/// The tables to pull again after the schema grew them, and where the next page of them starts. A table named in
+/// `columns` only gained those columns, each filled with the default given here, so the server answers with the rows
+/// that hold another value. Every other table comes whole.
 struct Refresh: Codable, Equatable, Sendable {
     let tables: [String]
     var after: After? = nil
+    var columns: [String: [String: JSONValue]]? = nil
 }
 
 struct SyncRequest: Codable, Sendable {
@@ -61,6 +64,9 @@ struct SyncRequest: Codable, Sendable {
     /// The space the cursor came from, empty before the first response that names one.
     let space: String
     var refresh: Refresh? = nil
+    /// The protocol 2 revision this client speaks: it merges under pending column edits, takes patches and reads
+    /// responses that leave out what holds no news. A server older than revisions drops the field.
+    var rev = 1
 }
 
 struct RejectedWrite: Codable, Equatable, Sendable {
@@ -77,22 +83,51 @@ struct PulledRow: Codable, Equatable, Sendable {
     let values: [String: JSONValue]?
 }
 
-struct SyncResponse: Codable, Equatable, Sendable {
+/// The columns of a row that changed. The reader holds the rest.
+struct PatchedRow: Codable, Equatable, Sendable {
+    let table: String
+    let id: String
+    let values: [String: JSONValue]
+}
+
+struct SyncResponse: Encodable, Equatable, Sendable {
     let head: Int
     let acked: Int
     let rejected: [RejectedWrite]
     let snapshot: Bool
     let rows: [PulledRow]
     let next: After?
-    /// Servers older than spaces leave it out.
+    /// Left out by servers older than spaces, and by a revision 1 server when it is the space the request named.
     var space: String? = nil
-    /// Only on the answer to a refresh: the tables this snapshot holds.
+    /// Only on the answer to a refresh: the tables this snapshot holds whole.
     var tables: [String]? = nil
+    var patches: [PatchedRow]? = nil
 }
 
+extension SyncResponse: Decodable {
+    /// A revision 1 server leaves out what holds no news: `snapshot` when false, `rows` when empty, `next` when null.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        head = try container.decode(Int.self, forKey: .head)
+        acked = try container.decodeIfPresent(Int.self, forKey: .acked) ?? 0
+        rejected = try container.decodeIfPresent([RejectedWrite].self, forKey: .rejected) ?? []
+        snapshot = try container.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
+        rows = try container.decodeIfPresent([PulledRow].self, forKey: .rows) ?? []
+        next = try container.decodeIfPresent(After.self, forKey: .next)
+        space = try container.decodeIfPresent(String.self, forKey: .space)
+        tables = try container.decodeIfPresent([String].self, forKey: .tables)
+        patches = try container.decodeIfPresent([PatchedRow].self, forKey: .patches)
+    }
+}
+
+/// What the live socket carries: a bare `head` is a nudge to pull, `space` marks the greeting, and `from` with `rows`
+/// and `patches` is everything that changed between the two heads, which a client at `from` applies without a request.
 struct LiveMessage: Codable, Sendable {
     let head: Int
     var space: String? = nil
+    var from: Int? = nil
+    var rows: [PulledRow]? = nil
+    var patches: [PatchedRow]? = nil
 }
 
 struct OutboxRow: Equatable, Sendable {
