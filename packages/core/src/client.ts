@@ -62,9 +62,11 @@ const SEEN_DDL =
 /**
  * The values `_seen` was last written for. Another engine version that applies a page moves one of them without
  * recording the rows it stored, as a build from before `_seen` does after a rollback, so a mismatch at migrate means
- * `_seen` no longer describes the pages in the database.
+ * `_seen` no longer describes the pages in the database. It starts with the revision the pages were applied under:
+ * a build from before revisions keeps its cursor through a snapshot and writes the same four values, and a page of
+ * ids answered to that cursor would keep rows the snapshot was sent to replace.
  */
-const SEEN_FOR = `(SELECT group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh'))`;
+const SEEN_FOR = `(SELECT 'rev 1' || char(10) || group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh'))`;
 
 type Group = { table: string; id: string; seq: number; ops: string[]; cols: Set<string> };
 
@@ -403,14 +405,11 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       driver.transaction(() => {
         const grown = migrate(driver, schema, "client");
         driver.exec(SEEN_DDL);
-        const older = meta("rev") === undefined;
         start();
         const paging = snapshot() !== null;
-        // A build from before revisions kept its cursor through a snapshot, whatever made the server send one.
-        if (paging && older) setMeta("cursor", 0);
         const pulling = refresh();
         // Pages another engine version applied are not in `_seen`, so the last page would take their rows for
-        // rows the server lacks: a snapshot starts over, and a refresh starts its pages over.
+        // rows the server lacks: a snapshot starts over at cursor 0, and a refresh starts its pages over.
         const untracked =
           (paging || pulling?.after !== undefined) &&
           driver.exec(

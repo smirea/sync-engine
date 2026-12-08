@@ -38,9 +38,11 @@ struct SyncStore: Sendable {
 
     /// The values `_seen` was last written for. Another engine version that applies a page moves one of them without
     /// recording the rows it stored, as a build from before `_seen` does after a rollback, so a mismatch at migrate
-    /// means `_seen` no longer describes the pages in the database.
+    /// means `_seen` no longer describes the pages in the database. It starts with the revision the pages were applied
+    /// under: a build from before revisions keeps its cursor through a snapshot and writes the same four values, and a
+    /// page of ids answered to that cursor would keep rows the snapshot was sent to replace.
     private static let seenFor = """
-    (SELECT group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) \
+    (SELECT 'rev 1' || char(10) || group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) \
     FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh'))
     """
 
@@ -70,14 +72,11 @@ struct SyncStore: Sendable {
         // The store's own table, which no generated statement names: an app pins the generator and this package
         // separately, so DDL the generator had to emit could be missing under a newer store.
         try db.execute(sql: "CREATE TABLE IF NOT EXISTS _seen (\"table\" TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (\"table\", id)) WITHOUT ROWID")
-        let older = try Bool.fetchOne(db, sql: "SELECT NOT EXISTS (SELECT 1 FROM _meta WHERE key = 'rev')") == true
         try start(db)
         let paging = try snapshot(db) != nil
-        // A build from before revisions kept its cursor through a snapshot, whatever made the server send one.
-        if paging, older { try db.execute(sql: "UPDATE _meta SET value = 0 WHERE key = 'cursor'") }
         let pulling = try refresh(db)
         // Pages another engine version applied are not in `_seen`, so the last page would take their rows for rows the
-        // server lacks: a snapshot starts over, and a refresh starts its pages over.
+        // server lacks: a snapshot starts over at cursor 0, and a refresh starts its pages over.
         let untracked = try (paging || pulling?.after != nil)
             && !Bool.fetchOne(db, sql: "SELECT (SELECT value FROM _meta WHERE key = 'seen') IS \(Self.seenFor)")!
         if untracked, let pulling { try setRefresh(Refresh(tables: pulling.tables, columns: pulling.columns), db) }

@@ -941,6 +941,23 @@ describe("a snapshot keeps what it does not change", () => {
     syncPages(server, updated);
     expect(noteIds(b)).toEqual(["n1", "n2", "n3", "n4", "n5"]);
   });
+
+  test("pages a build from before revisions applied are taken again from cursor 0, since that build kept its cursor through the snapshot", () => {
+    const { server, a, b } = setup(schema, { pageSize: 2 });
+    for (let i = 1; i <= 5; i++) insert(a, `n${i}`, `note ${i}`);
+    a.sync();
+    step(server, b.client);
+    // What that build leaves after a first page: the cursor it had, and `seen` written for it with no revision.
+    b.db.exec("UPDATE _meta SET value = 3 WHERE key = 'cursor'");
+    b.db.exec(
+      `INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', (SELECT group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh')))`,
+    );
+
+    const updated = createClient(b.db, schema);
+    updated.migrate();
+    expect(updated.request([])).toMatchObject({ cursor: 0 });
+    expect(updated.snapshot()).toBeNull();
+  });
 });
 
 describe("refresh", () => {
@@ -1364,6 +1381,31 @@ describe("live changes", () => {
     expect(server.dump().notes![0]).toMatchObject({ id: "n1", title: "kept", body: "" });
     expect(a.rows()).toEqual(server.dump().notes!);
     expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("a write a hook made through the space and rolled back reaches neither the writer nor a reader", () => {
+    let armed: Space | null = null;
+    const peers = undoing((_derived, undone) => {
+      const space = armed;
+      armed = null;
+      if (!space) return;
+      undone(() =>
+        space.write(
+          [{ table: "notes", id: "phantom", op: "put", values: { title: "rolled back" } }],
+          undefined,
+        ),
+      );
+    });
+    const { server, a, b, text } = peers;
+    armed = server;
+    insert(a, "n3", "three");
+    a.sync();
+    expect(JSON.parse(text()!)).toEqual({ head: server.head() });
+    expect(a.client.cursor()).toBe(server.head());
+    b.pull();
+    expect(a.rows()).toEqual(server.dump().notes!);
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(server.dump().notes!.map((note) => note.id)).toEqual(["n1", "n2", "n3"]);
   });
 
   test("a change carries only the columns whose value differs, and a write that changes nothing carries no row", () => {
@@ -2117,6 +2159,32 @@ describe("space hooks", () => {
       v2.migrate();
       v2.migrate();
       expect(runs).toBe(2);
+    });
+
+    test("a write a server migration rolled back is not sent to readers, who are told to pull", () => {
+      const driver = bunSqlite(":memory:");
+      const commits: Commit[] = [];
+      const space = createSpace(driver, schema, {
+        onCommit: (commit) => commits.push(commit),
+        serverMigration: {
+          descriptor: "v1",
+          apply(d, server) {
+            server.put("notes", "kept", { owner: "sys", title: "kept" });
+            try {
+              d.transaction(() => {
+                server.put("notes", "phantom", { owner: "sys", title: "rolled back" });
+                throw new Error("undo");
+              });
+            } catch {}
+          },
+        },
+      });
+      space.migrate();
+      expect(space.dump().notes!.map((note) => note.id)).toEqual(["kept"]);
+      expect(space.head()).toBe(1);
+      expect(JSON.parse(space.live(commits.at(-1)!, { rev: 1, client: "reader" })!)).toEqual({
+        head: 1,
+      });
     });
 
     test("QuotaExceededError inside admit rolls back the transaction instead of becoming a refusal", () => {

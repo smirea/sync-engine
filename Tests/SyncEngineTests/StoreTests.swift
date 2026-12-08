@@ -137,6 +137,22 @@ import Testing
         #expect(request.after == nil)
     }
 
+    @Test func pagesABuildFromBeforeRevisionsAppliedAreTakenAgainFromCursor0SinceThatBuildKeptItsCursorThroughTheSnapshot() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 8, snapshot: true, rows: [Fixture.note("n1", title: "a")], next: After(table: "notes", id: "n1")), store)
+        // What that build leaves after a first page: the cursor it had, and `seen` written for it with no revision.
+        try pool.sql("UPDATE _meta SET value = 3 WHERE key = 'cursor'")
+        try pool.sql("""
+        INSERT OR REPLACE INTO _meta (key, value) VALUES ('seen', (SELECT group_concat(coalesce((SELECT value FROM _meta WHERE key = name), ''), char(10)) \
+        FROM (SELECT 'cursor' AS name UNION ALL SELECT 'after' UNION ALL SELECT 'snapshot_head' UNION ALL SELECT 'refresh')))
+        """)
+
+        try pool.write { try store.migrate($0) }
+        let request = try pool.read { try store.request(client: "c", writes: [], $0) }
+        #expect(request.cursor == 0)
+        #expect(request.after == nil)
+    }
+
     @Test func aRefreshWhoseCursorAnotherEngineVersionMovedStartsItsPagesOver() throws {
         let (pool, store) = try grown()
         try pool.apply(Fixture.response(head: 9, snapshot: true, rows: [Fixture.note("n1", title: "a", stars: 3)], next: After(table: "notes", id: "n1"), tables: ["notes"]), store)

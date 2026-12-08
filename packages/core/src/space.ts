@@ -295,7 +295,7 @@ export function createSpace<C = void>(
   let txChanges = new Map<string, Tracked>();
   let txClient: string | null = null;
   let txLost = false;
-  /** Whether the app's own code ran in the transaction: a hook or a `change`, which may roll back a savepoint. */
+  /** Whether the app's own code ran in the transaction: a hook, a `change` or a migration, which may roll back a savepoint. */
   let txGuest = false;
   /** Commits whose tracked changes cannot be trusted, so a reader is told only that the head moved. */
   const untracked = new WeakSet<Commit>();
@@ -352,11 +352,12 @@ export function createSpace<C = void>(
    * own around a write, which takes the write and its seq with it and leaves what was tracked here behind. So the
    * seqs the transaction stored are read back: when they are not the ones tracked, nothing tracked is trusted, the
    * head is the one stored and readers pull. A row written more than once may have lost an earlier write alone,
-   * which its seq does not show, so it is read again and goes out whole.
+   * which its seq does not show, so it is read again and goes out whole. Only the outermost transaction settles:
+   * a `write` a hook makes sits inside the savepoint the hook may still roll back.
    */
   const settledHead = (): number => {
     const head = readHead();
-    if (txDepth === 0 || txHeadSettled) return head;
+    if (txDepth !== 1 || txHeadSettled) return head;
     txHeadSettled = true;
     if (!txGuest) return head;
     const kept = new Set(
@@ -1089,6 +1090,7 @@ export function createSpace<C = void>(
           if (top > 0) driver.exec("UPDATE _changes SET seq = ? WHERE seq = ?", [stored, top]);
           else setMeta("horizon", stored);
         }
+        txGuest = true;
         options.serverMigration?.apply(driver, writer);
         driver.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('server_schema', ?)", [
           fingerprint,
