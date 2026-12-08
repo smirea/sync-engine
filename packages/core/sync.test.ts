@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 import { bunSqlite } from "../bun-sqlite/src/index.ts";
+import { CLIENT_REV } from "./src/client.ts";
 import {
   createClient,
   createSpace,
   defineSchema,
+  fromLive,
   QuotaExceededError,
+  seriesOf,
   type Client,
   type Commit,
   type LiveMessage,
@@ -246,7 +249,7 @@ describe("two clients and one space", () => {
     a.sync();
     expect(a.rows()).toEqual([row("n1", "local title", { body: "remote body" })]);
     expect(a.rows()).toEqual(server.dump().notes!);
-    expect(a.client.request([]).rev).toBe(1);
+    expect(a.client.request([]).rev).toBe(CLIENT_REV);
   });
 
   test("an additive migration adds a column on both sides", () => {
@@ -1247,6 +1250,25 @@ describe("live changes", () => {
     const text = () => peers.server.live(commits.at(-1)!, { rev: 1, client: "reader" });
     return { ...peers, commits, text, last: () => JSON.parse(text()!) as LiveMessage };
   }
+
+  test("a revision 2 socket is sent a long series as its differences and a revision 1 socket as text, and either reader holds the text", () => {
+    const { server, a, b, commits } = live();
+    const series = JSON.stringify(
+      Array.from({ length: 60 }, (_, n) => [1_765_200_000 + n * 120, 60 + (n % 5) / 2]),
+    );
+    update(a, "n1", "body", series);
+    a.sync();
+    const sent = (rev: number) =>
+      JSON.parse(server.live(commits.at(-1)!, { rev, client: "reader" })!) as LiveMessage;
+    expect(sent(1).patches).toEqual([{ table: "notes", id: "n1", values: { body: series } }]);
+    expect(sent(2).patches).toEqual([
+      { table: "notes", id: "n1", values: { body: seriesOf(series) as never } },
+    ]);
+    expect(JSON.stringify(sent(2)).length).toBeLessThan(JSON.stringify(sent(1)).length / 2);
+    b.client.live(fromLive(sent(2)));
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(b.rows().find((note) => note.id === "n1")!.body).toBe(series);
+  });
 
   test("a reader at the head a commit started from takes its changes and holds what the server holds", () => {
     const { server, a, b, last } = live();

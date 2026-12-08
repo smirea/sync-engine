@@ -360,7 +360,7 @@ import Testing
 
     @Test func aDatabaseAnOlderBuildLeftWithAnEditWaitingSaysNoRevisionUntilThePushOfThatEditIsAnswered() throws {
         let (pool, store) = try Fixture.migratedPool()
-        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == 1)
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == clientRev)
         try pool.apply(Fixture.response(head: 1, rows: [Fixture.note("n1", title: "a", body: "b", stars: 1)]), store)
         try pool.sql("UPDATE notes SET title = 'mine' WHERE id = 'n1'")
         try pool.sql("DELETE FROM _meta WHERE key = 'rev'")
@@ -368,7 +368,7 @@ import Testing
         #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == nil)
         try pool.apply(Fixture.response(head: 2, acked: 1, rows: [Fixture.note("n1", title: "mine", body: "theirs", stars: 1)]), store)
         #expect(try pool.strings("SELECT title || ':' || body FROM notes") == ["mine:theirs"])
-        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == 1)
+        #expect(try pool.read { try store.request(client: "c", writes: [], $0) }.rev == clientRev)
     }
 
     @Test func aPatchChangesOnlyTheColumnsItNamesAndNoColumnWithAPendingEdit() throws {
@@ -418,6 +418,44 @@ import Testing
             PulledRow(table: "notes", id: "n1", deleted: 0, values: ["title": .string("a"), "stars": .integer(1)]),
             PulledRow(table: "notes", id: "n2", deleted: 0, values: ["title": .string("b"), "stars": .null]),
         ])
+    }
+
+    @Test func aSeriesSentAsDifferencesReadsAsTheTextTheServerHoldsAloneOrPacked() throws {
+        let series = #"{"s":[[1765200000,120,120],[6000,25,-650],[-5,5,1]],"e":[0,2,1]}"#
+        let text = "[[1765200000,60,-0.5],[1765200120,60.25,0],[1765200240,53.75,0.1]]"
+        let body = #"{"head":5,"acked":0,"rejected":[],"rows":[{"table":"notes","id":"n3","deleted":0,"values":{"body":\#(series)}}],"patches":[{"table":"notes","id":"n4","values":{"body":\#(series)}}],"packed":[{"table":"notes","columns":["title","body"],"rows":[["n1","a",\#(series)],["n2","b",null]]}]}"#
+        let response = try JSONDecoder().decode(SyncResponse.self, from: Data(body.utf8))
+        #expect(response.rows == [
+            PulledRow(table: "notes", id: "n3", deleted: 0, values: ["body": .string(text)]),
+            PulledRow(table: "notes", id: "n1", deleted: 0, values: ["title": .string("a"), "body": .string(text)]),
+            PulledRow(table: "notes", id: "n2", deleted: 0, values: ["title": .string("b"), "body": .null]),
+        ])
+        #expect(response.patches == [PatchedRow(table: "notes", id: "n4", values: ["body": .string(text)])])
+        let live = try JSONDecoder().decode(LiveMessage.self, from: Data(#"{"head":6,"from":5,"rows":[],"patches":[{"table":"notes","id":"n4","values":{"body":\#(series)}}]}"#.utf8))
+        #expect(live.patches == [PatchedRow(table: "notes", id: "n4", values: ["body": .string(text)])])
+    }
+
+    @Test func rowsPackedByColumnReadAsTheRowsTheServerHoldsAndColumnsNoServerMadeFailTheResponse() throws {
+        let packed = { (cols: String) in Data(#"{"head":9,"snapshot":true,"packed":[{"table":"meals","columns":["food","grams","note"],"cols":\#(cols)}]}"#.utf8) }
+        let meal = "oats with milk and a banana"
+        let response = try JSONDecoder().decode(SyncResponse.self, from: packed(#"[["a","b","c","d"],{"d":["\#(meal)","eggs"],"i":[0,0,1,0]},[100,101,102,103],["first",null,null,null]]"#))
+        #expect(response.rows == ["a", "b", "c", "d"].enumerated().map { n, id in
+            PulledRow(table: "meals", id: id, deleted: 0, values: [
+                "food": .string(n == 2 ? "eggs" : meal),
+                "grams": .integer(Int64(100 + n)),
+                "note": n == 0 ? .string("first") : .null,
+            ])
+        })
+        for cols in [#"[["a","b"],["x","y"],[1,2]]"#, #"[["a","b"],["x"],[1,2],[null,null]]"#, #"[["a","b"],{"d":["x"],"i":[0,1]},[1,2],[null,null]]"#] {
+            #expect(throws: DecodingError.self) { try JSONDecoder().decode(SyncResponse.self, from: packed(cols)) }
+        }
+    }
+
+    @Test func aSeriesNoServerMadeFailsTheResponseInsteadOfReadingAsSomeText() {
+        for series in [#"{"s":[]}"#, #"{"s":[[1,2],[3]]}"#, #"{"s":[[0.5]]}"#, #"{"s":[[1]],"e":[0,0]}"#, #"{"s":[[9223372036854775807,1]]}"#] {
+            let body = #"{"head":5,"acked":0,"rejected":[],"rows":[{"table":"notes","id":"n3","deleted":0,"values":{"body":\#(series)}}]}"#
+            #expect(throws: DecodingError.self) { try JSONDecoder().decode(SyncResponse.self, from: Data(body.utf8)) }
+        }
     }
 
     @Test func anUnchangedPulledRowIsNotRewrittenAndAChangedOneIs() throws {

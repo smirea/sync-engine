@@ -6,6 +6,7 @@ import {
   createSpace,
   defineSchema,
   handleSync,
+  seriesOf,
   type Commit,
   type SqlDriver,
   type SyncRequest,
@@ -715,6 +716,52 @@ describe("createSyncClient", () => {
     await pulled;
     expect(requests).toBe(2);
     expect(b.rows()).toEqual(a.rows());
+  });
+
+  test("a series heard on the live socket is stored as the text its writer stored, and one that cannot be read is pulled", async () => {
+    const { fetch, space } = server();
+    let requests = 0;
+    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests++;
+      return fetch(input, init);
+    }) as typeof fetch;
+    const series = (first: number) =>
+      JSON.stringify(Array.from({ length: 60 }, (_, n) => [first + n * 120, 60 + (n % 5)]));
+    const a = peer(fetch);
+    insert(a.db, "n1", "one");
+    await a.client.sync();
+    const socket = sockets();
+    const b = peer(counting, { WebSocket: socket.Socket });
+    await b.client.sync();
+    b.client.start();
+    socket.created[0]!.open();
+    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    const heard = (title: string) => {
+      const from = space.head();
+      a.db.exec("UPDATE notes SET title = ? WHERE id = 'n1'", [title]);
+      return a.client.sync().then(() => ({ head: space.head(), from, rows: [] }));
+    };
+
+    const first = await heard(series(1_765_200_000));
+    const changed = b.nextChange();
+    socket.created[0]!.message(
+      JSON.stringify({
+        ...first,
+        patches: [{ table: "notes", id: "n1", values: { title: seriesOf(series(1_765_200_000)) } }],
+      }),
+    );
+    await changed;
+    expect(b.rows()).toEqual([{ id: "n1", title: series(1_765_200_000), done: 0 }]);
+    expect(requests).toBe(1);
+
+    const second = await heard(series(1_765_300_000));
+    const pulled = settled(b.client);
+    socket.created[0]!.message(
+      JSON.stringify({ ...second, patches: [{ table: "notes", id: "n1", values: { title: { s: [[1, 2], [3]] } } }] }),
+    );
+    await pulled;
+    expect(b.rows()).toEqual([{ id: "n1", title: series(1_765_300_000), done: 0 }]);
+    expect(requests).toBe(2);
   });
 
   test("changes heard on the live socket during a sync are applied when it settles, without another request", async () => {

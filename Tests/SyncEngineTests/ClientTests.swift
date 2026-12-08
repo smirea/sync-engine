@@ -381,6 +381,15 @@ struct ClientTests {
         #expect(client.head == 6)
     }
 
+    @Test func aSocketMessageWhoseRowsCannotBeReadIsItsHeadAloneWhichIsPulledFor() {
+        let broken = Data(#"{"head":9,"from":8,"rows":[],"patches":[{"table":"notes","id":"n1","values":{"body":{"s":[[1,2],[3]]}}}]}"#.utf8)
+        let message = SyncClient.liveMessage(broken)
+        #expect(message?.head == 9)
+        #expect(message?.from == nil)
+        #expect(message?.patches == nil)
+        #expect(SyncClient.liveMessage(Data("pong".utf8)) == nil)
+    }
+
     @Test func aLiveGreetingMatchingHeadAndSpaceSkipsPullWhileNewerHeadOrSpacePulls() async throws {
         let (client, _) = try client()
         StubServer.reset(StubServer.json(200, Fixture.response(head: 5, rows: [], space: "space-a")))

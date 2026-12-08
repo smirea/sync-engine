@@ -1,5 +1,6 @@
 import {
   createClient,
+  fromLive,
   fromTerse,
   GZIP_MIN_BYTES,
   gzipBody,
@@ -545,13 +546,20 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         return;
       }
       if (typeof parsed.head !== "number") return;
-      received(state, {
-        head: parsed.head,
-        space: typeof parsed.space === "string" ? parsed.space : undefined,
-        from: typeof parsed.from === "number" ? parsed.from : undefined,
-        rows: Array.isArray(parsed.rows) ? parsed.rows : undefined,
-        patches: Array.isArray(parsed.patches) ? parsed.patches : undefined,
-      });
+      let message: LiveMessage;
+      try {
+        message = fromLive({
+          head: parsed.head,
+          space: typeof parsed.space === "string" ? parsed.space : undefined,
+          from: typeof parsed.from === "number" ? parsed.from : undefined,
+          rows: Array.isArray(parsed.rows) ? parsed.rows : undefined,
+          patches: Array.isArray(parsed.patches) ? parsed.patches : undefined,
+        });
+      } catch {
+        // Rows that cannot be read are pulled instead.
+        message = { head: parsed.head };
+      }
+      received(state, message);
     });
     socket.addEventListener("close", () => {
       if (state.socket === socket) drop(state);

@@ -525,7 +525,7 @@ public final class SyncClient {
     /// writes are not sent back to it, and the cursor so the greeting brings what was missed. With something to push or
     /// to pull the client syncs anyway, and that response brings it.
     var liveQuery: [URLQueryItem] {
-        var query = [URLQueryItem(name: "rev", value: "1"), URLQueryItem(name: "client", value: clientID)]
+        var query = [URLQueryItem(name: "rev", value: String(clientRev)), URLQueryItem(name: "client", value: clientID)]
         if !needsLocalSync {
             query += [URLQueryItem(name: "cursor", value: String(head)), URLQueryItem(name: "space", value: spaceID)]
         }
@@ -584,11 +584,18 @@ public final class SyncClient {
                 @unknown default: Data()
                 }
                 await opened()
-                if let message = try? JSONDecoder().decode(LiveMessage.self, from: data) { await onMessage(message) }
+                if let message = Self.liveMessage(data) { await onMessage(message) }
             }
         } catch {
             return connected.withLock { $0 }
         }
+    }
+
+    /// What a socket frame says. Rows that cannot be read leave the head, which the client pulls for.
+    nonisolated static func liveMessage(_ data: Data) -> LiveMessage? {
+        struct Head: Decodable { let head: Int }
+        if let message = try? JSONDecoder().decode(LiveMessage.self, from: data) { return message }
+        return (try? JSONDecoder().decode(Head.self, from: data)).map { LiveMessage(head: $0.head) }
     }
 
     func socketOpened() {

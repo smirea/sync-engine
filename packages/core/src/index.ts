@@ -30,6 +30,7 @@ export { createClient, type Applied, type Client, type SnapshotProgress } from "
 export {
   bearerToken,
   BodyTooLarge,
+  fromLive,
   fromTerse,
   GZIP_MIN_BYTES,
   gzipBody,
@@ -43,3 +44,4 @@ export {
   withBearer,
   type TerseResponse,
 } from "./http.ts";
+export { SERIES_MIN_CHARS, seriesOf, seriesText, type Series, type WireValue } from "./series.ts";

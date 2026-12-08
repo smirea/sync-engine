@@ -1,7 +1,9 @@
 import { z } from "zod";
 import type { Space } from "./space.ts";
+import { withoutSeries, withSeries, type WireValue } from "./series.ts";
 import { rowKey } from "./sql.ts";
 import type {
+  LiveMessage,
   LiveReader,
   PackedRows,
   PulledRow,
@@ -108,25 +110,35 @@ export async function handleSync<C = void>(
   const typed: SyncRequest = parsed.data;
   const response = space.sync(typed, context[0] as C);
   return Response.json(
-    typed.protocol === 2 && (typed.rev ?? 0) >= 1 ? terse(response, typed.space) : response,
+    typed.protocol === 2 && (typed.rev ?? 0) >= 1 ? terse(response, typed.space, typed.rev) : response,
   );
 }
 
+/**
+ * One column of packed rows as a revision 2 reader is sent it: a value per row, or each distinct value once in `d` and
+ * a position in it per row in `i`.
+ */
+export type PackedColumn = WireValue[] | { d: (string | null)[]; i: number[] };
+/** Packed rows by column: the ids first, then each of `columns` in order. */
+export type PackedColumns = { table: string; columns: string[]; cols: PackedColumn[] };
+
 /** A response on the wire to a revision 1 client: `packed` holds rows that `rows` then leaves out. */
-export type TerseResponse = Partial<SyncResponse> & { packed?: PackedRows[] };
+export type TerseResponse = Partial<SyncResponse> & { packed?: (PackedRows | PackedColumns)[] };
 
 /**
  * The response as a revision 1 client is sent it: what holds no news is left out, and `fromTerse` puts it back. Most
- * responses answer a push or an empty pull, where this is all but `head` and `acked`.
+ * responses answer a push or an empty pull, where this is all but `head` and `acked`. A revision 2 client is sent
+ * long series of numbers as `Series`.
  */
-export function terse(response: SyncResponse, space: string | undefined): TerseResponse {
-  const { snapshot, rows, next, space: own, ...rest } = response;
-  const { packed, loose } = pack(rows);
+export function terse(response: SyncResponse, space: string | undefined, rev = 1): TerseResponse {
+  const { snapshot, rows, next, space: own, patches, ...rest } = response;
+  const { packed, loose } = pack(rev >= 2 ? withSeries(rows) : rows);
   return {
     ...rest,
+    ...(patches ? { patches: rev >= 2 ? withSeries(patches) : patches } : {}),
     ...(snapshot ? { snapshot } : {}),
     ...(loose.length ? { rows: loose } : {}),
-    ...(packed.length ? { packed } : {}),
+    ...(packed.length ? { packed: rev >= 2 ? packed.map(byColumn) : packed } : {}),
     ...(next ? { next } : {}),
     ...(own !== undefined && own !== space ? { space: own } : {}),
   };
@@ -158,23 +170,86 @@ function pack(rows: PulledRow[]): { packed: PackedRows[]; loose: PulledRow[] } {
   };
 }
 
-const unpack = ({ table, columns, rows }: PackedRows): PulledRow[] =>
-  rows.map(([id, ...values]) => ({
-    table,
+/** A column is sent as a dictionary when its repeats come to more than this many characters a row. */
+const DICTIONARY_GAIN = 8;
+
+function dictionary(column: WireValue[]): PackedColumn {
+  const places = new Map<string | null, number>();
+  const d: (string | null)[] = [];
+  const i: number[] = [];
+  let repeated = 0;
+  for (const value of column) {
+    if (value !== null && typeof value !== "string") return column;
+    let place = places.get(value);
+    if (place === undefined) {
+      place = d.length;
+      places.set(value, place);
+      d.push(value);
+    } else {
+      repeated += value?.length ?? 0;
+    }
+    i.push(place);
+  }
+  return repeated > DICTIONARY_GAIN * column.length ? { d, i } : column;
+}
+
+/**
+ * Packed rows turned on their side for a revision 2 reader. A column's values resemble each other more than a row's
+ * do, so compression finds more to share, and a value many rows hold, such as the food logged every morning, is sent
+ * once however far apart its rows are: gzip looks back 32 KB and no further.
+ */
+const byColumn = ({ table, columns, rows }: PackedRows): PackedColumns => ({
+  table,
+  columns,
+  cols: Array.from({ length: columns.length + 1 }, (_, at) => {
+    const column = rows.map((row) => row[at] as WireValue);
+    return at ? dictionary(column) : column;
+  }),
+});
+
+function byRow({ columns, cols }: PackedColumns): WireValue[][] {
+  if (!Array.isArray(cols) || cols.length !== columns.length + 1) {
+    throw new TypeError("packed columns that are not the id and one per name");
+  }
+  const read = cols.map((column) => {
+    if (Array.isArray(column)) return column;
+    return column.i.map((place) => {
+      if (!Number.isInteger(place) || place < 0 || place >= column.d.length) {
+        throw new TypeError("a packed value its dictionary does not hold");
+      }
+      return column.d[place]!;
+    });
+  });
+  const count = read[0]!.length;
+  if (read.some((column) => column.length !== count)) throw new TypeError("packed columns of different lengths");
+  return Array.from({ length: count }, (_, row) => read.map((column) => column[row]!));
+}
+
+const unpack = (packed: PackedRows | PackedColumns): PulledRow[] =>
+  ("cols" in packed ? byRow(packed) : packed.rows).map(([id, ...values]) => ({
+    table: packed.table,
     id: String(id),
     deleted: 0,
-    values: Object.fromEntries(columns.map((name, i) => [name, (values[i] ?? null) as Value])),
+    values: Object.fromEntries(packed.columns.map((name, i) => [name, (values[i] ?? null) as Value])),
   }));
 
 /** A response as it was before `terse`, for a client to read whichever server sent it. */
-export const fromTerse = ({ packed, ...response }: TerseResponse): SyncResponse => ({
+export const fromTerse = ({ packed, patches, ...response }: TerseResponse): SyncResponse => ({
   head: 0,
   acked: 0,
   rejected: [],
   snapshot: false,
   next: null,
   ...response,
-  rows: [...(response.rows ?? []), ...(packed ?? []).flatMap(unpack)],
+  ...(patches ? { patches: withoutSeries(patches) } : {}),
+  rows: withoutSeries([...(response.rows ?? []), ...(packed ?? []).flatMap(unpack)]),
+});
+
+/** A socket message's rows as the store holds them. */
+export const fromLive = (message: LiveMessage): LiveMessage => ({
+  ...message,
+  ...(message.rows ? { rows: withoutSeries(message.rows) } : {}),
+  ...(message.patches ? { patches: withoutSeries(message.patches) } : {}),
 });
 
 export const LIVE_PROTOCOL = "sync-engine.v1";

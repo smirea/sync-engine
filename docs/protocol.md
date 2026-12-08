@@ -285,6 +285,41 @@ Two client rules keep a page of ids from ever meeting a client that does not hol
 
 **It reads a field left out as that field holding no news.** The response leaves out `snapshot` when false, `rows` when empty, `next` when null, and `space` when it equals the request's. `head`, `acked` and `rejected` are always there. The answer to a push that applied as sent is `{"head": 58, "acked": 12, "rejected": []}`.
 
+## Revision 2
+
+A client that sends `"rev": 2`, in its requests and in the query of its `/live` URL, says everything revision 1 says and two things more.
+
+**It reads series.** A value of 256 characters or more that is a JSON array of number tuples, such as a day of `[second, heart rate]` samples, may be sent as an object in place of the string, in `rows`, in `packed` and in `patches`, in a response or a live message:
+
+```json
+{ "s": [[1765200000, 120, 120], [6000, 25, -650]], "e": [0, 2] }
+```
+
+`s` holds one array per tuple position: that position's first number, then each number's difference from the one before it. `e` gives the decimal places each position was scaled by to make its numbers integers, and is left out when no position was scaled. The object above stands for the text `[[1765200000,60],[1765200120,60.25],[1765200240,53.75]]`. The client rebuilds that text and stores it, so neither side's tables, nor an app's own code, know a series was sent: add each difference to the running total of its position, write the total with `e` decimal places and without trailing zeros or a bare point, and join the tuples with commas and no space.
+
+The server sends a value this way only when the rebuilt text is the stored text character for character: every tuple has the same number of positions (at most 8), every number is written as `JSON.stringify` writes it (no space, no exponent, no leading or trailing zero, no `-0`) in at most 15 digits, and every scaled number is within ±2^52. Any other value is sent as its text. One response or message is read for series up to 8,000,000 characters of such values; past that the rest goes out as text, which bounds the CPU a large snapshot page costs. A client that is sent a series no server could have made (columns of different lengths, a number that is not an integer) fails that response, and pulls in place of that live message.
+
+Samples at a steady interval become one number repeated, which compression on the wire all but removes.
+
+**It reads packed rows by column.** An entry of `packed` carries `cols` in place of `rows`: one array per column, the ids first and then each of `columns` in order, every one as long as the entry has rows.
+
+```json
+{
+  "table": "meals",
+  "columns": ["food", "grams", "note"],
+  "cols": [
+    ["a", "b", "c", "d"],
+    { "d": ["oats with milk and a banana", "eggs"], "i": [0, 0, 1, 0] },
+    [100, 101, 102, 103],
+    ["first", null, null, null]
+  ]
+}
+```
+
+A column may be an object instead of an array: `d` holds each distinct value once, in the order rows first hold it, and `i` holds one position in `d` per row. The server sends a column this way when every value in it is a string or null and the repeats come to more than 8 characters a row. Row `n` of the entry is the `n`th value of each column. A client that is sent columns of different lengths, another number of columns than `columns` names plus one, or a position `d` does not hold, fails that response. Live messages carry no `packed`.
+
+A client at revision 1 is sent series as text and packed rows by row, and a server older than revision 2 answers a revision 2 client as it answers revision 1. Requests carry text either way: a client does not know its server's revision before it is answered.
+
 ## Live updates
 
 The server exposes a WebSocket at `/live` with the same authorization. Immediately upon accepting a connection, it sends `{"head": 57, "space": "6f1c..."}` so a reconnecting client already at that `(head, space)` with no pending writes, snapshot, or refresh can skip `POST /sync` (older servers that omit the greeting fall back to a pull after 1 s). After any commit that advanced `head`, it sends `{"head": 57}` to every connected client, the writer included. A client pulls when `head > cursor` (deferring nudges that arrive mid-sync until that sync settles), when `space` differs, or when `head < cursor`.

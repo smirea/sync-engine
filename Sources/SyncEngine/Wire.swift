@@ -16,6 +16,46 @@ func gzipped(_ data: Data) -> Data? {
     return member
 }
 
+/// The protocol 2 revision this client speaks, in every request and in the socket's query.
+let clientRev = 2
+
+/// A long text value that is a JSON array of number tuples, as a revision 2 reader is sent it: one array per tuple
+/// position holding its first number and then each difference from the one before, scaled by `e` decimal places.
+/// `text` is the value as the server holds it, character for character, which is how the TypeScript client reads it.
+private struct Series: Decodable {
+    let s: [[Int64]]
+    let e: [Int]?
+
+    var text: String? {
+        guard let count = s.first?.count, count > 0, s.allSatisfy({ $0.count == count }),
+              e.map({ $0.count == s.count && $0.allSatisfy((0...15).contains) }) ?? true
+        else { return nil }
+        var totals = [Int64](repeating: 0, count: s.count)
+        var text = "["
+        for n in 0..<count {
+            text += n == 0 ? "[" : ",["
+            for c in s.indices {
+                let (total, overflow) = totals[c].addingReportingOverflow(s[c][n])
+                if overflow { return nil }
+                totals[c] = total
+                if c > 0 { text += "," }
+                text += Self.decimal(total, places: e?[c] ?? 0)
+            }
+            text += "]"
+        }
+        return text + "]"
+    }
+
+    private static func decimal(_ scaled: Int64, places: Int) -> String {
+        guard places > 0 else { return String(scaled) }
+        var digits = String(scaled.magnitude)
+        if digits.count <= places { digits = String(repeating: "0", count: places + 1 - digits.count) + digits }
+        var fraction = digits.suffix(places)
+        while fraction.last == "0" { fraction.removeLast() }
+        return (scaled < 0 ? "-" : "") + digits.dropLast(places) + (fraction.isEmpty ? "" : "." + fraction)
+    }
+}
+
 enum JSONValue: Codable, Equatable, Sendable {
     case string(String)
     case integer(Int64)
@@ -30,8 +70,13 @@ enum JSONValue: Codable, Equatable, Sendable {
             self = .integer(integer)
         } else if let double = try? container.decode(Double.self) {
             self = .double(double)
+        } else if let text = try? container.decode(String.self) {
+            self = .string(text)
         } else {
-            self = .string(try container.decode(String.self))
+            guard let text = try container.decode(Series.self).text else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "a series no server made")
+            }
+            self = .string(text)
         }
     }
 
@@ -80,10 +125,10 @@ struct SyncRequest: Codable, Sendable {
     /// The space the cursor came from, empty before the first response that names one.
     let space: String
     var refresh: Refresh? = nil
-    /// The protocol 2 revision this client speaks: it merges under pending column edits, takes patches and reads
-    /// responses that leave out what holds no news. A server older than revisions drops the field. Left out for the
-    /// first push of a database an older build left with edits waiting, so that push is echoed.
-    var rev: Int? = 1
+    /// The protocol 2 revision this client speaks: it merges under pending column edits, takes patches, reads
+    /// responses that leave out what holds no news, and reads series. A server older than revisions drops the field.
+    /// Left out for the first push of a database an older build left with edits waiting, so that push is echoed.
+    var rev: Int? = clientRev
 }
 
 struct RejectedWrite: Codable, Equatable, Sendable {
@@ -114,10 +159,48 @@ struct HeldRows: Codable, Equatable, Sendable {
 }
 
 /// Rows of one table that carry the same columns, as arrays: the id, then each column's value in `columns` order.
+/// A revision 2 server sends them by column under `cols`, the ids first.
 private struct PackedRows: Decodable {
     let table: String
     let columns: [String]
     let rows: [[JSONValue]]
+
+    private enum CodingKeys: String, CodingKey { case table, columns, rows, cols }
+
+    /// One column: a value per row, or each distinct value once in `d` and a place in it per row in `i`.
+    private struct Column: Decodable {
+        let values: [JSONValue]
+
+        private enum CodingKeys: String, CodingKey { case d, i }
+
+        init(from decoder: any Decoder) throws {
+            guard let dictionary = try? decoder.container(keyedBy: CodingKeys.self) else {
+                values = try decoder.singleValueContainer().decode([JSONValue].self)
+                return
+            }
+            let distinct = try dictionary.decode([JSONValue].self, forKey: .d)
+            let places = try dictionary.decode([Int].self, forKey: .i)
+            guard places.allSatisfy(distinct.indices.contains) else {
+                throw DecodingError.dataCorruptedError(forKey: .i, in: dictionary, debugDescription: "a packed value its dictionary does not hold")
+            }
+            values = places.map { distinct[$0] }
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        table = try container.decode(String.self, forKey: .table)
+        columns = try container.decode([String].self, forKey: .columns)
+        guard let cols = try container.decodeIfPresent([Column].self, forKey: .cols) else {
+            rows = try container.decode([[JSONValue]].self, forKey: .rows)
+            return
+        }
+        let count = cols.first?.values.count ?? 0
+        guard cols.count == columns.count + 1, cols.allSatisfy({ $0.values.count == count }) else {
+            throw DecodingError.dataCorruptedError(forKey: .cols, in: container, debugDescription: "packed columns no server made")
+        }
+        rows = (0..<count).map { row in cols.map { $0.values[row] } }
+    }
 
     var pulled: [PulledRow] {
         rows.compactMap { row in

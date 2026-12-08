@@ -5,6 +5,7 @@ import {
   migrateServerEngine,
   serverSchemaFingerprint,
 } from "./schema.ts";
+import { withSeries } from "./series.ts";
 import { rowKey, upsert } from "./sql.ts";
 import type {
   After,
@@ -965,12 +966,21 @@ export function createSpace<C = void>(
 
   const encoder = new TextEncoder();
   const nudge = (head: number) => JSON.stringify({ head } satisfies LiveMessage);
-  const fits = (message: LiveMessage): string | null => {
-    const text = JSON.stringify(message);
+  const fits = (message: LiveMessage, rev: number): string | null => {
+    const text = JSON.stringify(
+      rev < 2
+        ? message
+        : {
+            ...message,
+            ...(message.rows ? { rows: withSeries(message.rows) } : {}),
+            ...(message.patches ? { patches: withSeries(message.patches) } : {}),
+          },
+    );
     // No text is shorter in bytes than in code units, so most messages that are too long are never encoded.
     return text.length > liveBytes || encoder.encode(text).length > liveBytes ? null : text;
   };
   const shared = new WeakMap<Commit, string | null>();
+  const sharedSeries = new WeakMap<Commit, string | null>();
   const whole = new WeakMap<Commit, PulledRow[]>();
 
   function live(
@@ -983,12 +993,16 @@ export function createSpace<C = void>(
     const { from, head } = commit;
     const view = hooks.view?.(context);
     if (!view) {
-      // Every reader of a space without views is sent the same text.
-      if (!shared.has(commit)) {
+      // Every reader of a space without views is sent the same text, one for each way of writing it.
+      const texts = reader.rev < 2 ? shared : sharedSeries;
+      if (!texts.has(commit)) {
         const { rows, patches } = sparseRows(commit.changes);
-        shared.set(commit, fits({ head, from, rows, ...(patches.length ? { patches } : {}) }));
+        texts.set(
+          commit,
+          fits({ head, from, rows, ...(patches.length ? { patches } : {}) }, reader.rev),
+        );
       }
-      return shared.get(commit) ?? nudge(head);
+      return texts.get(commit) ?? nudge(head);
     }
     // A view decides on whole rows, and a row the reader starts to see is one it does not hold. They are read once
     // for every socket the commit goes to.
@@ -1004,7 +1018,7 @@ export function createSpace<C = void>(
       view.expand ? [...changed, ...view.expand(changed)] : changed,
       new Set(),
     ).map(withoutId);
-    return fits({ head, from, rows }) ?? nudge(head);
+    return fits({ head, from, rows }, reader.rev) ?? nudge(head);
   }
 
   const greet = (reader: LiveReader, context: C): string => withTx(() => greeting(reader, context));
@@ -1030,13 +1044,10 @@ export function createSpace<C = void>(
       );
       if (!response.snapshot) {
         const { rows, patches } = response;
-        const message = fits({
-          head: response.head,
-          space: id,
-          from: cursor,
-          rows,
-          ...(patches?.length ? { patches } : {}),
-        });
+        const message = fits(
+          { head: response.head, space: id, from: cursor, rows, ...(patches?.length ? { patches } : {}) },
+          reader.rev,
+        );
         if (message) return message;
       }
     }

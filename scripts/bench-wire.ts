@@ -5,7 +5,8 @@
  * statements, rows returned and rows changed.
  * The rows Cloudflare bills, which count index entries, are measured under workerd by `scripts/bench-rows.ts`.
  * Two real sync clients talk to one in-process space through `handleSync` and a stub socket hub that sends what the
- * servers send: `bun scripts/bench-wire.ts [--json]`.
+ * servers send: `bun scripts/bench-wire.ts [--json] [--rev1]`. With `--rev1` the server answers as it does a client
+ * from before revision 2, which is sent series as text.
  */
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { Database } from "bun:sqlite";
@@ -25,6 +26,8 @@ import {
 
 const WIDE_ROWS = 1500;
 const NARROW_ROWS = 3000;
+const SERIES_DAYS = 30;
+const REV1 = Bun.argv.includes("--rev1");
 
 const columns = {
   entries: {
@@ -45,11 +48,18 @@ const columns = {
     position: integer("position").notNull().default(0),
     updated_at: text("updated_at").notNull(),
   },
+  days: {
+    id: text("id").primaryKey(),
+    heart: text("heart", { mode: "json" }).notNull().default([]),
+    stress: text("stress", { mode: "json" }).notNull().default([]),
+    battery: text("battery", { mode: "json" }).notNull().default([]),
+  },
 };
 const schema = defineSchema({
   tables: {
     entries: sqliteTable("entries", columns.entries),
     todos: sqliteTable("todos", columns.todos),
+    days: sqliteTable("days", columns.days),
   },
 });
 /** The same tables after an app release added a column to `todos`. */
@@ -57,6 +67,7 @@ const grownSchema = defineSchema({
   tables: {
     entries: sqliteTable("entries", columns.entries),
     todos: sqliteTable("todos", { ...columns.todos, note: text("note") }),
+    days: sqliteTable("days", columns.days),
   },
 });
 
@@ -150,6 +161,7 @@ class StubSocket extends EventTarget {
   constructor(readonly url: string) {
     super();
     this.reader = liveReader(url);
+    if (REV1) this.reader.rev = Math.min(this.reader.rev, 1);
     queueMicrotask(() => {
       this.readyState = 1;
       StubSocket.hub.sockets.add(this);
@@ -193,7 +205,13 @@ const fetchStub = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const zipped = typeof sent === "string" ? null : new Uint8Array(sent as ArrayBuffer);
   counters.requestBytes += zipped ? Bun.gunzipSync(zipped).length : bytes(sent as string);
   counters.requestSent += zipped ? zipped.length : bytes(sent as string);
-  const response = await handleSync(space, request);
+  const said = JSON.parse(zipped ? new TextDecoder().decode(Bun.gunzipSync(zipped)) : (sent as string));
+  const response = await handleSync(
+    space,
+    REV1 && said.rev
+      ? new Request(input, { method: "POST", body: JSON.stringify({ ...said, rev: 1 }) })
+      : request,
+  );
   const body = await response.text();
   counters.responseBytes += bytes(body);
   // A body gzip would make longer goes out as it is.
@@ -261,6 +279,31 @@ const insertTodo = (p: Peer, id = uuid()) => {
   return id;
 };
 
+/**
+ * A day of wearable samples up to `hours`, the shape a-better-me keeps per day: a heart rate every 2 minutes, and a
+ * stress score to two places and a battery level every 3.
+ */
+function daySeries(day: number, hours: number) {
+  const start = 1_780_000_000 + day * 86_400;
+  const walk = (name: string, every: number, low: number, high: number, places: number) => {
+    const points: [number, number][] = [];
+    let s = day * 7919 + name.length;
+    const next = () => ((s = (Math.imul(s, 1103515245) + 12345) >>> 0) / 4294967296);
+    let value = (low + high) / 2;
+    for (let at = 0; at < hours * 3600; at += every) {
+      value = Math.min(high, Math.max(low, value + (next() - 0.5) * (high - low) * 0.06));
+      points.push([start + at, Math.round(value * 10 ** places) / 10 ** places]);
+    }
+    return JSON.stringify(points);
+  };
+  return [walk("heart", 120, 45, 160, 0), walk("stress", 180, 0, 100, 2), walk("battery", 180, 5, 100, 0)];
+}
+const insertDay = (p: Peer, day: number, hours: number) =>
+  p.db.exec("INSERT INTO days (id, heart, stress, battery) VALUES (?, ?, ?, ?)", [
+    `2026-06-${String(day + 1).padStart(2, "0")}`,
+    ...daySeries(day, hours),
+  ]);
+
 /** A push by the writer, measured apart from what it costs the reader that hears about it over its live socket. */
 async function pushAndFollow(operation: string, a: Peer, b: Peer, change: () => unknown) {
   b.client.stop();
@@ -327,6 +370,16 @@ await measure("reconnect with nothing new", "idle device", [a, b], () => {
   b.client.start();
 });
 await measure("tab becomes visible, socket open", "idle device", [a, b], () => b.client.wake());
+
+await pushAndFollow(`${SERIES_DAYS} days of wearable series`, a, b, () => {
+  for (let day = 0; day < SERIES_DAYS; day++) insertDay(a, day, day === SERIES_DAYS - 1 ? 12 : 24);
+});
+await liveFollow("the day's series grow by an hour", a, b, () =>
+  a.db.exec("UPDATE days SET heart = ?, stress = ?, battery = ? WHERE id = ?", [
+    ...daySeries(SERIES_DAYS - 1, 13),
+    `2026-06-${String(SERIES_DAYS).padStart(2, "0")}`,
+  ]),
+);
 
 {
   // An app release that grew one table: the device migrates and pulls that table whole.

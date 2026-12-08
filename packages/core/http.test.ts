@@ -7,6 +7,7 @@ import {
   defineSchema,
   BodyTooLarge,
   fromTerse,
+  seriesOf,
   gzipBody,
   handleSync,
   requestText,
@@ -128,6 +129,82 @@ describe("handleSync", () => {
       body: (await gzipBody(body))!,
     });
   const gzipped = async (body: string) => handleSync(space, await zip(body));
+
+  test("a revision 2 client is sent long series as their differences, alone or packed, and reads back the rows the server holds; a revision 1 client is sent text", async () => {
+    const days = createSpace(
+      bunSqlite(":memory:"),
+      defineSchema({
+        tables: {
+          days: sqliteTable("days", {
+            id: text("id").primaryKey(),
+            beats: text("beats"),
+            note: text("note"),
+          }),
+        },
+      }),
+    );
+    days.migrate();
+    const beats = (day: number) =>
+      JSON.stringify(Array.from({ length: 80 }, (_, n) => [1_765_200_000 + day * 86_400 + n * 120, 60 + n]));
+    days.write([1, 2, 3].map((day) => ({ table: "days", id: `d${day}`, op: "put", values: { beats: beats(day), note: "x" } })));
+    const pull = async (rev: number, cursor: number) => {
+      const response = await handleSync(
+        days,
+        new Request("http://x/sync", {
+          method: "POST",
+          body: JSON.stringify({ protocol: 2, client: `r${rev}`, cursor, writes: [], space: days.space(), rev }),
+        }),
+      );
+      return response.text();
+    };
+    const [old, now] = [await pull(1, 0), await pull(2, 0)];
+    expect(old).toContain(JSON.stringify(beats(1)));
+    expect(JSON.parse(now).packed[0].cols[1][0]).toEqual(seriesOf(beats(1)));
+    expect(now.length).toBeLessThan(old.length / 2);
+    expect(fromTerse(JSON.parse(now))).toEqual(fromTerse(JSON.parse(old)));
+
+    days.write([{ table: "days", id: "d2", op: "patch", values: { beats: beats(9) } }]);
+    const alone = JSON.parse(await pull(2, 3));
+    expect(alone.rows[0].values.beats).toEqual(seriesOf(beats(9)));
+    expect(fromTerse(alone).rows).toEqual([
+      { table: "days", id: "d2", deleted: 0, values: { beats: beats(9), note: "x" } },
+    ]);
+  });
+
+  test("a revision 2 client is sent packed rows by column, a long value many rows hold once, and reads back the rows a revision 1 client is sent by row", () => {
+    const meal = "oats with milk and a banana";
+    const rows: PulledRow[] = ["a", "b", "c", "d"].map((id, n) => ({
+      table: "meals",
+      id,
+      deleted: 0,
+      values: { food: n === 2 ? "eggs" : meal, grams: 100 + n, note: n ? null : "first" },
+    }));
+    const response: SyncResponse = { head: 9, acked: 0, rejected: [], snapshot: true, rows, next: null };
+    const columns = ["food", "grams", "note"];
+    expect(terse(response, "s", 1).packed).toEqual([
+      {
+        table: "meals",
+        columns,
+        rows: [["a", meal, 100, "first"], ["b", meal, 101, null], ["c", "eggs", 102, null], ["d", meal, 103, null]],
+      },
+    ]);
+    const sent = terse(response, "s", 2);
+    expect(sent.packed).toEqual([
+      {
+        table: "meals",
+        columns,
+        cols: [["a", "b", "c", "d"], { d: [meal, "eggs"], i: [0, 0, 1, 0] }, [100, 101, 102, 103], ["first", null, null, null]],
+      },
+    ]);
+    expect(fromTerse(JSON.parse(JSON.stringify(sent))).rows).toEqual(rows);
+  });
+
+  test("packed columns no server made are refused, not read as some rows", () => {
+    const packed = (cols: unknown) => ({ head: 1, packed: [{ table: "meals", columns: ["food"], cols }] });
+    expect(() => fromTerse(packed([["a", "b"]]) as never)).toThrow(TypeError);
+    expect(() => fromTerse(packed([["a", "b"], ["x"]]) as never)).toThrow(TypeError);
+    expect(() => fromTerse(packed([["a", "b"], { d: ["x"], i: [0, 1] }]) as never)).toThrow(TypeError);
+  });
 
   test("a body sent gzipped is read as the request it holds", async () => {
     const response = await gzipped(

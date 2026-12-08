@@ -71,7 +71,7 @@ const SEEN_FOR = `(SELECT 'rev 1' || char(10) || group_concat(coalesce((SELECT v
 type Group = { table: string; id: string; seq: number; ops: string[]; cols: Set<string> };
 
 /** The protocol 2 revision this client speaks: it merges under pending column edits and takes patches. */
-export const CLIENT_REV = 1;
+export const CLIENT_REV = 2;
 
 /** A patch arrived for a row this client should hold and does not, so what it holds is not what the sender assumed. */
 class Stale extends Error {}

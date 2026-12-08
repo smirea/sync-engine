@@ -196,7 +196,7 @@ struct SyncStore: Sendable {
         return SyncRequest(
             protocol: 2, client: client, cursor: try cursor(db), writes: writes, after: progress?.after,
             space: try meta("space", db) ?? "", refresh: progress == nil ? try refresh(db) : nil,
-            rev: try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM _meta WHERE key = 'rev')") == true ? 1 : nil
+            rev: try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM _meta WHERE key = 'rev')") == true ? clientRev : nil
         )
     }
 
