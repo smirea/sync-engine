@@ -2,46 +2,59 @@
 
 The exact shapes every implementation shares: the TypeScript core and clients, the Swift client, and the Bend model in `spec/`. The decisions behind them are in [`decisions/sync.md`](decisions/sync.md).
 
-Protocol 2 adds horizon compaction on the server and paged snapshots. A server accepts protocol 1 and protocol 2 for one release; see [Protocol 1](#protocol-1) for what a v1 request gets. `space` and `refresh` are optional fields of protocol 2, added without a new version: a side that does not know one leaves it out or ignores it, and the other side converges anyway.
+Protocol 2 adds horizon compaction on the server and paged snapshots. A server accepts protocol 1 and protocol 2 for one release; see [Protocol 1](#protocol-1) for what a v1 request gets. `space`, `refresh` and `rev` are optional fields of protocol 2, added without a new version: a side that does not know one leaves it out or ignores it, and the other side converges anyway. `rev` is the protocol 2 revision a client speaks; what a server may send a client at [revision 1](#revision-1) is collected in one section, and every other section describes what a client without `rev` gets.
 
 ## App tables
 
 Every synced table has `id TEXT PRIMARY KEY`. Columns use SQLite storage classes only: `TEXT`, `INTEGER`, `REAL`. JSON is `TEXT`. Booleans are `INTEGER` 0 or 1. Timestamps are whatever text or integer the app chooses; the engine never interprets them. The DDL is identical on the server and on every client, generated from the app's Drizzle `sqlite-core` schema.
 
-Schema evolution is additive only. On start, server and client compare `PRAGMA table_info` with the schema and run `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE ... ADD COLUMN` for what is missing. A removed column stays in place and is ignored. A column whose type must change gets a new name. Unknown columns in a write are ignored by the server; unknown columns in a pulled row are ignored by the client. Rows a client pulled before it had a table or a column were stored without it, and the server resends a row only when it changes. So a client whose migrate created a table or added a column records those tables in `_meta.refresh`, in the same transaction, and keeps its cursor: its next sync pulls those tables whole and everything else as a delta ([Refresh](#refresh)). Two cases start a full snapshot over instead, by setting `_meta.cursor` to 0 and deleting `after`, `snapshot_head` and `refresh`: a cursor of 0, which gets a full snapshot anyway, and a snapshot in progress, whose earlier pages were stored without the new column.
+Schema evolution is additive only. On start, server and client compare `PRAGMA table_info` with the schema and run `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE ... ADD COLUMN` for what is missing. A removed column stays in place and is ignored. A column whose type must change gets a new name. Unknown columns in a write are ignored by the server; unknown columns in a pulled row are ignored by the client. Rows a client pulled before it had a table or a column were stored without it, and the server resends a row only when it changes. So a client whose migrate created a table or added a column records those tables in `_meta.refresh`, in the same transaction, and keeps its cursor: its next sync pulls a created table whole, of a table that gained columns only those columns where they hold another value than the default the migrate filled in, and everything else as a delta ([Refresh](#refresh)). Two cases start a full snapshot over instead, by setting `_meta.cursor` to 0 and deleting `after`, `snapshot_head` and `refresh`: a cursor of 0, which gets a full snapshot anyway, and a snapshot in progress, whose earlier pages were stored without the new column.
 
 ## Server tables
 
 ```sql
-CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("table", id));
+CREATE TABLE IF NOT EXISTS _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _changes_seq ON _changes (seq);
-CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS _log (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, client TEXT NOT NULL, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, "values" TEXT);
-CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value);
+CREATE INDEX IF NOT EXISTS _changes_deleted_at ON _changes (deleted_at, seq) WHERE deleted = 1;
+CREATE TABLE IF NOT EXISTS _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
 ```
 
-`_meta` holds three integers, all 0 on a fresh space and inserted with `INSERT OR IGNORE` on every migrate, so an existing space gains them on upgrade:
+The server creates these tables, and each app table, `WITHOUT ROWID`: the primary key is the table's own tree, so an insert writes one entry where a rowid table writes the row and an entry of the key's index. A table that exists stays as it was created, so a database from before this keeps its rowid tables and every statement reads and writes both shapes alike. The clients' DDL is unchanged.
 
-- `head`: the last assigned seq.
+`_meta` holds integers, all 0 on a fresh space and inserted with `INSERT OR IGNORE` on every migrate, so an existing space gains them on upgrade:
+
 - `horizon`: every tombstone with `seq <= horizon` may be gone. A pull from a cursor below it gets a snapshot.
 - `compacted_at`: when compaction last ran, in the server's clock (`Date.now()` milliseconds unless the space was given another clock).
+- `head`: a number the head never exceeds, not the head. See below.
+- `seq_head`: 1 once the database has been checked for a stored head above every seq. See below.
 
 and one text value, also inserted with `INSERT OR IGNORE` on every migrate:
 
 - `space`: a random UUID minted when the space is created and never changed. A cursor means something only in the space that issued it.
 
-`_changes` keeps one row per app row written since the horizon, with `deleted = 1` as a tombstone. A live row's entry is never removed, since delta pulls need it. `_log.at` is the server clock at the write.
+`_changes` keeps one row per app row written since the horizon, with `deleted = 1` as a tombstone and `deleted_at` the server clock at that delete, null on a live row. A live row's entry is never removed, since delta pulls need it.
+
+### The head
+
+The head is the last assigned seq. It is not stored: `head = max(max(_changes.seq), horizon)`, read through `_changes_seq` once per transaction, and the next seq is `head + 1`. Every counted write already stores its seq in `_changes`, so a commit writes no row for the head. The horizon is the floor because compaction can delete the tombstone that held the highest seq, and it moves the horizon up to that seq in the same transaction.
+
+Two rules keep the head exact:
+
+- At the end of a transaction that assigned a seq, the head is read from `_changes` again. A hook can roll back a savepoint of its own around a derived write, and the seqs of those writes go with it; the response and the commit carry the head as stored, and the readers of such a commit are sent `{"head": N}` and pull.
+- `_meta.head` stays at or above the head. When the head passes it, it is set to `head + 64`, one row written per 64 seqs. A build from before this reads `_meta.head` as the head, so a rollback to it starts at a head no cursor is ahead of, and the seqs it skips are never missed. It is read nowhere else.
+
+A database from before the derived head stored the head exactly, and a seq given out and rolled back, or a restore, may have left it above every row. Migrate checks once, before it writes `seq_head`: when the stored head is above `max(max(seq), horizon)`, the `_changes` row with the highest seq takes the stored head as its seq (and is sent once more to every reader), or the horizon is set to the stored head when `_changes` is empty. No cursor is then ahead of the head, and no client is sent a snapshot for the upgrade.
 
 ### Compaction
 
-A space has `retention` (default 30 days) and `compactEvery` (default one hour). At the end of a sync, after the response is computed, when `now - compacted_at > compactEvery`, the server compacts in the same transaction:
+A space has `retention` (default 90 days) and `compactEvery` (default one day). At the end of a sync, after the response is computed, when `now - compacted_at > compactEvery`, the server compacts in the same transaction:
 
-1. `horizon := max(horizon, max(_log.seq) where _log.at < now - retention)`.
-2. `DELETE FROM _changes WHERE deleted = 1 AND seq <= horizon`.
-3. `DELETE FROM _log WHERE seq <= horizon`.
-4. Store `horizon` and `compacted_at := now`.
+1. `expired := max(seq) of the tombstones with deleted_at < now - retention`, read from `_changes_deleted_at`.
+2. When there is one: `horizon := max(horizon, expired)`, `DELETE FROM _changes WHERE deleted = 1 AND deleted_at < now - retention`, and store `horizon`.
+3. Store `compacted_at := now`.
 
-`space.compact()` runs the same steps on demand and returns the horizon. The horizon never decreases. A tombstone written for a rejected insert follows the same rule as any other.
+`space.compact()` runs the same steps on demand and returns the horizon. The horizon never decreases, and live rows never move it. A tombstone written for a rejected insert follows the same rule as any other.
 
 ## Client tables
 
@@ -60,7 +73,7 @@ CREATE TABLE IF NOT EXISTS _seen ("table" TEXT NOT NULL, id TEXT NOT NULL, PRIMA
 - `applying`: 1 while pulled rows are being written, else absent or 0.
 - `space`: the `space` of the last response that carried one, absent before the first.
 - `after` and `snapshot_head`: present together only while a paged snapshot is in progress. `after` is the JSON `{"table": ..., "id": ...}` of the last row received, `snapshot_head` the `head` of the snapshot's first page. Both are written and cleared in the same transaction as the rows they describe.
-- `refresh`: present only while tables the schema grew are still to be pulled whole. It is the JSON `{"tables": [...], "after": {"table": ..., "id": ...}}`, sent as the request's `refresh`, with `after` present once a page of them has landed. The client never leaves a full snapshot in progress and `refresh` set together.
+- `refresh`: present only while tables the schema grew are still to be pulled. It is the JSON `{"tables": [...], "after": {"table": ..., "id": ...}, "columns": {...}}`, sent as the request's `refresh`, with `after` present once a page of them has landed. The client never leaves a full snapshot in progress and `refresh` set together.
 - `seen`: the `cursor`, `after`, `snapshot_head` and `refresh` values as the last apply left them, which are the values `_seen` was written for. Migrate compares it with the current values.
 
 Writes are captured by generated triggers, one set per app table, so no client code can forget to queue a change:
@@ -138,6 +151,16 @@ A client with `_meta.refresh` and no snapshot in progress sends that value as `r
 
 `refresh.after` is the `next` of the previous refresh page. It sits inside `refresh` so that a server older than refresh, which drops the whole field, never reads it as the `after` of a full snapshot.
 
+`refresh.columns` is optional and names, for a table of `refresh.tables` that only gained columns, those columns with the value the client's migrate gave every row it held (the column's default, or null):
+
+```json
+"refresh": { "tables": ["tasks", "labels"], "columns": { "tasks": { "github": null, "title_mode": "auto" } } }
+```
+
+A table without an entry is pulled whole. A server older than `columns` ignores it and answers every table whole.
+
+A client at [revision 1](#revision-1) adds `"rev": 1` to every request.
+
 ## Server apply
 
 In one transaction, in ascending `seq` order (the server sorts the batch, since coalescing emits groups in first-seen order with each group's largest `seq`), for each write:
@@ -145,7 +168,7 @@ In one transaction, in ascending `seq` order (the server sorts the batch, since 
 1. If `seq <= _clients[client]`, skip it as a replay, and otherwise set `_clients[client] := seq` before the next write. This is the exactly-once replay rule, and it is what the Bend model proves.
 2. Validate: known table, known op, column names filtered to the schema, storage class per column, `NOT NULL` respected, the app's optional validator per column (for JSON shapes). An `id` validator runs against the write's `id` for `put` and `patch`, and its failure reads `id: <message>`. A failure puts `{ seq, table, id, reason }` into `rejected` and the write is otherwise skipped.
 3. `put`: upsert the full row with `INSERT ... ON CONFLICT (id) DO UPDATE SET` every column (missing nullable columns become their default or null). Never `INSERT OR REPLACE`: it is a delete plus an insert and cascades through foreign keys. `patch`: `UPDATE` the named columns; if no row exists, the write is a no-op and not counted. `delete`: `DELETE`, counted even when no row exists, so the tombstone reaches clients that still hold the row.
-4. For a counted write: `head := head + 1`, `_changes[(table, id)] := (head, deleted)`, and one `_log` row.
+4. For a counted write: `head := head + 1` and `_changes[(table, id)] := (head, deleted, deleted_at)`. A `patch` updates only the columns whose value differs from the row's, and is counted also when none does.
 5. `_clients[client] := max(_clients[client], max(seq) over the batch)`, applied even when writes were rejected or no-ops, so the client clears its outbox. `acked` in the response is that stored value.
 6. For every rejected, skipped or replayed write, the current server row or tombstone for its `(table, id)` is included in `rows` whatever its `seq`, so the client replaces the value the server did not take. A replay gets one because the response that said whether the write landed, and with which row, never reached the client. A row whose `_changes` entry was compacted comes back as a tombstone.
 
@@ -187,7 +210,7 @@ Every protocol 2 response carries `space`.
 
 - Delta: `snapshot` is `false`, `rows` are every `_changes` entry with `seq > cursor` joined with the current full row, `next` is `null`.
 - Full snapshot: `snapshot` is `true`, `rows` holds live rows only, in schema table order then by `id` (SQLite's default text order), starting after `after` when the request carried one, at most `pageSize` rows (space option, default 1000). `next` is the `{ table, id }` of the last row when more rows follow, else `null`. Every page carries the current `head`.
-- Refresh: a snapshot of the tables `refresh.tables` names that the server has, in the same order and pages, starting after `refresh.after`. `snapshot` is `true` and `tables` lists those tables in schema order, which is how the client tells a refresh from a full snapshot. A name the server does not have is skipped, so `tables` and `rows` may be empty. The rows of step 6 of the server apply ride along as in any response, also when their table is not one of `tables`. No other response carries `tables`.
+- Refresh: a snapshot of the tables `refresh.tables` names that the server has, in the same order and pages, starting after `refresh.after`. `snapshot` is `true` and `tables` lists those tables in schema order, which is how the client tells a refresh from a full snapshot. A name the server does not have is skipped, so `tables` and `rows` may be empty. A table with an entry in `refresh.columns` is answered by column instead: for each row where one of the named columns `IS NOT` the value the client named, in id order, one entry of `patches` with the named columns. Such a table is left out of `tables`, since the page does not hold it whole, and `next` may be the key of a patched row. The rows of step 6 of the server apply ride along as in any response, also when their table is not one of `tables`. No other response carries `tables`.
 
 Status codes: 200 on success even with rejections; 400 for a body that is not this shape; 401 from the app's auth; 426 when `protocol` is not 1 or 2.
 
@@ -215,10 +238,10 @@ Migrate trusts `_seen` only when `_meta.seen` equals the stored `cursor`, `after
 
 ### Refresh
 
-A refresh is how a client catches up on tables its schema grew without pulling the whole space. The client keeps its cursor, pulls the grown tables whole, then pulls a delta:
+A refresh is how a client catches up on tables its schema grew without pulling the whole space. The client keeps its cursor, pulls what the grown tables lack, then pulls a delta:
 
-1. Migrate records the grown tables in `_meta.refresh`.
-2. Each request carries `refresh` until the server answers a page with `next` null. Rows of those tables are upserted, so only rows whose values differ are written, and rows the server no longer shows the reader are deleted with the last page.
+1. Migrate records the grown tables in `_meta.refresh`. For a table it only added columns to, it also records each added column with the value SQLite gave the rows already there: the column's default, or null. The TypeScript client takes it from the schema; the Swift client, whose schema carries no defaults, evaluates the column's `dflt_value` from `PRAGMA table_info`. A table it created, or one whose default it cannot evaluate, gets no entry and is pulled whole. A refresh already recorded is merged: a table pending whole stays whole.
+2. Each request carries `refresh` until the server answers a page with `next` null. Rows of the tables in `tables` are upserted, so only rows whose values differ are written, and rows of those tables the server no longer shows the reader are deleted with the last page. `patches` update the columns they name and delete nothing: of a table refreshed by column the client keeps every row it has.
 3. The next request carries no `refresh` and gets the delta from the cursor the client kept.
 
 The server decides whether a refresh is enough. A cursor that needs a full snapshot gets one from the first page whatever the request's `refresh` says, also in the middle of a refresh, and the client drops `_meta.refresh` when that page arrives. A server older than refresh answers the first refresh request with a delta, and the client falls back to a full snapshot as step 6 says. A client older than refresh never sends the field and resets its cursor to 0 when its schema grows, which every server answers with a full snapshot.
@@ -231,10 +254,34 @@ One sync is: collect the outbox, build the request from `_meta` (`cursor`, `spac
 
 A `{ "protocol": 1, ... }` request is served as before: a snapshot carries every live row in one response and the response has no `next` key. Protocol 1 ignores the horizon on the client side by construction: a v1 client at a cursor below the horizon gets a full snapshot like cursor 0 and wipes, which is what it already does for `snapshot: true`. The removal condition is in [`decisions/sync.md`](decisions/sync.md).
 
+## Revision 1
+
+A client that sends `"rev": 1` says three things about itself, and the server uses each to send less. A server that does not know `rev` ignores it and answers as the sections above say, which such a client reads the same way.
+
+**It merges a pulled row under its pending column edits.** Step 4 of the client apply becomes: a row whose `_outbox` entries are all `update`s is written in every column but the ones those entries name; a row with a pending `insert` or `delete` is skipped as before; a tombstone is skipped while any entry for its row is pending. So the server need not send a writer its own write back for the other columns to arrive, and when the request's cursor equals the head as it was before the request's writes, the response is built from what the transaction changed and `_changes` is not read:
+
+- A write that applied as sent is left out. A `put` or `patch` applied as sent when every value the server stored is the value the client sent and the client sent no column the server lacks; a `delete` always did.
+- A write the server stored differently (a hook's `admit` changed it, or the client lacks a column) comes back as the whole current row.
+- A row a hook derived comes back whole when it is new, as a tombstone when deleted, and as a patch of the changed columns otherwise.
+- The rows of step 6 of the server apply come back as in any response.
+
+With a `view`, the rows of the delta pass through it as before, and then the client's own writes that applied as sent are dropped.
+
+**It takes `patches`.** A response or a live message may carry `patches: [{ "table", "id", "values" }]`: columns of a row the reader holds. The client updates those columns except the ones with a pending `update`, skips the patch when the row has a pending `insert` or `delete`, and writes nothing when the row already holds the values. `patches` is left out when empty. The `values` of a row in `rows` leave out `id`, which the row already names.
+
+**It reads a field left out as that field holding no news.** The response leaves out `snapshot` when false, `rows` when empty, `next` when null, and `space` when it equals the request's. `head`, `acked` and `rejected` are always there. The answer to a push that applied as sent is `{"head": 58, "acked": 12, "rejected": []}`.
+
 ## Live updates
 
-The server exposes a WebSocket at `/live` with the same authorization. Immediately upon accepting a connection, it sends `{"head": 57, "space": "6f1c..."}` so a reconnecting client already at that `(head, space)` with no pending writes, snapshot, or refresh can skip `POST /sync` (older servers that omit the greeting fall back to a pull after 1 s). After any sync that advanced `head`, it sends `{"head": 57}` to every connected client, the writer included. A client pulls when `head > cursor` (deferring nudges that arrive mid-sync until that sync settles), when `space` differs, or when `head < cursor`. Clients keep the socket alive with `ping`/`pong` (text `"ping"`/`"pong"` via edge auto-response in browsers, RFC 6455 protocol pings in Swift) and do not run a periodic HTTP poll while the socket is healthy, falling back to HTTP pulls only while the socket is disconnected.
+The server exposes a WebSocket at `/live` with the same authorization. Immediately upon accepting a connection, it sends `{"head": 57, "space": "6f1c..."}` so a reconnecting client already at that `(head, space)` with no pending writes, snapshot, or refresh can skip `POST /sync` (older servers that omit the greeting fall back to a pull after 1 s). After any commit that advanced `head`, it sends `{"head": 57}` to every connected client, the writer included. A client pulls when `head > cursor` (deferring nudges that arrive mid-sync until that sync settles), when `space` differs, or when `head < cursor`.
+
+A client at revision 1 opens `/live?rev=1&client=<its id>`, and adds `&cursor=<cursor>&space=<space>` when its cursor is above 0 and it has nothing to push and no snapshot or refresh in progress. Its socket then carries the changes themselves:
+
+- **After a commit**, each revision 1 socket is sent `{"head": 58, "from": 57, "rows": [...], "patches": [...]}`: every change between the two heads, as a reader that held every row at `from` needs it (a new row whole, a tombstone, or a patch of the changed columns). The socket whose `client` made the commit is sent nothing: the response to its request says the same. With a `view`, each reader is sent the changed rows whole, as its view shows them, and no patches. A message longer than `liveBytes` (default 16 KB), and a commit whose seqs a hook rolled back, go out as `{"head": 58}`.
+- **In the greeting**, when the query's `space` is the server's, `horizon <= cursor < head` and `head - cursor <= 128`, the server answers the delta from that cursor as `{"head": 58, "space": "6f1c...", "from": 42, "rows": [...], "patches": [...]}`, unless it is longer than `liveBytes`. Any other reader gets the plain greeting.
+
+The client applies a message with `from` as a delta with `acked` 0, in one transaction, only when `from` equals its cursor, `head >= from`, it holds a space and the message names no other, and no snapshot or refresh is in progress. A patch for a row the client does not hold and has no pending entry for rolls that transaction back. A message it does not apply counts as `{"head": N}`, and it pulls. A message that arrives while a sync is in flight waits for that sync and is then applied in order, and a socket that opens while a sync is in flight starts no second request. Clients keep the socket alive with `ping`/`pong` (text `"ping"`/`"pong"` via edge auto-response in browsers, RFC 6455 protocol pings in Swift) and do not run a periodic HTTP poll while the socket is healthy, falling back to HTTP pulls only while the socket is disconnected.
 
 ## What the Bend model covers
 
-`spec/sync.bend` models the server over opaque naturals: tables, ids, columns and values are `Nat`, `_changes` is the model's `changes`, `_clients` is `clients`, `_meta.horizon` is `horizon`. `apply` is one write; `applyBatch` sorts by seq and folds `apply`; `compact(s, h)` is compaction to horizon `h`; `pull(s, cursor)` answers `Snapshot{rows, head}` below the horizon (or at cursor 0) and `Delta{items, head}` above; `pullPage(s, after, n)` is one snapshot page. The client side is `applyPull` (no outbox skip) and `collect(client, local, outbox)`, the coalescing rule over `Entry{seq, table, id, op}`. `spec/vectors.json` is generated from the model's JavaScript build and replayed through the TypeScript core in `packages/core/spec.test.ts`, including compaction at a fixed write, an outbox through `collect` and one batch, and pages taken while writes land followed by a delta. The model's `applyPull` replaces the client's rows with a snapshot's. The clients reach the same rows by upserting and deleting what the snapshot lacked, which the vectors check. Refresh is outside the model, as views and space identity are: it is a snapshot of some tables followed by a delta the model already has.
+`spec/sync.bend` models the server over opaque naturals: tables, ids, columns and values are `Nat`, `_changes` is the model's `changes`, `_clients` is `clients`, `_meta.horizon` is `horizon`. `apply` is one write; `applyBatch` sorts by seq and folds `apply`; `compact(s, h)` is compaction to horizon `h`; `pull(s, cursor)` answers `Snapshot{rows, head}` below the horizon (or at cursor 0) and `Delta{items, head}` above; `pullPage(s, after, n)` is one snapshot page. The client side is `applyPull` (no outbox skip) and `collect(client, local, outbox)`, the coalescing rule over `Entry{seq, table, id, op}`. `spec/vectors.json` is generated from the model's JavaScript build and replayed through the TypeScript core in `packages/core/spec.test.ts`, including compaction at a fixed write, an outbox through `collect` and one batch, and pages taken while writes land followed by a delta. The model's `applyPull` replaces the client's rows with a snapshot's. The clients reach the same rows by upserting and deleting what the snapshot lacked, which the vectors check. Refresh is outside the model, as views and space identity are: it is a snapshot of some tables followed by a delta the model already has. Revision 1 is outside it too. It changes which of the model's rows a response or a socket carries to a reader that already holds the others, never the server state a write leaves or the rows a client ends with, which `packages/core/sync.test.ts` and the Swift tests check per rule. The model's `head` is the head as [The head](#the-head) derives it.

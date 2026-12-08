@@ -147,7 +147,7 @@ const fromCollected = (w: Write): WriteVector =>
 function freshSpace(pageSize?: number) {
   const driver = bunSqlite(":memory:");
   const time = { now: 0 };
-  const space = createSpace(driver, schema, { now: () => time.now, pageSize });
+  const space = createSpace(driver, schema, { now: () => time.now, pageSize, retention: RETENTION });
   space.migrate();
   let applied = 0;
   return {

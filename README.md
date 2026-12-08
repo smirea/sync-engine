@@ -23,7 +23,7 @@ Offline-first apps usually mean a hosted sync service, a managed Postgres, an al
 2. **Write locally.** The app writes to its own SQLite (sqlite-wasm on OPFS on the web, shared across tabs; GRDB on iOS and macOS). Triggers record each change in `_outbox` as a put, patch or delete.
 3. **Sync in one round trip.** `POST /sync {clientId, cursor, writes}` sends the outbox. The server applies writes exactly once per client sequence and answers with every row changed since the cursor, or a paged snapshot for a new or long-offline client.
 4. **Resolve conflicts simply.** Column-level last write to arrive wins, a delete beats a later patch, and a rejected write is dropped and restored on the next pull.
-5. **Stay live.** A hibernating WebSocket nudges clients with the new cursor so other devices pull within milliseconds. Old tombstones and log rows compact behind a retention horizon.
+5. **Stay live.** A hibernating WebSocket carries each change to the other devices, which apply it within milliseconds and make no request. Old tombstones compact behind a retention horizon.
 
 ## Packages
 

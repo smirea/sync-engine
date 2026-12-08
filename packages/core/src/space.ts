@@ -80,9 +80,12 @@ export type ServerMigration = {
 
 export type SpaceOptions<C = void> = {
   hooks?: SpaceHooks<C>;
-  /** Milliseconds a tombstone stays before compaction may drop it. Default 30 days. */
+  /**
+   * Milliseconds a tombstone stays before compaction may drop it. Default 90 days: a device away for longer pulls
+   * every row again, and a tombstone kept is one small row.
+   */
   retention?: number;
-  /** Milliseconds between compactions, checked at the end of every sync. Default one hour. */
+  /** Milliseconds between compactions, checked at the end of every sync. Default one day: each one writes a row. */
   compactEvery?: number;
   /** Most rows in one protocol 2 snapshot page. Default 1000. */
   pageSize?: number;
@@ -257,8 +260,8 @@ export function createSpace<C = void>(
 ): Space<C> {
   const tables = new Map(schema.tables.map((table) => [table.name, table]));
   const everything: Scope[] = schema.tables.map((table) => ({ table }));
-  const retention = options.retention ?? 30 * DAY;
-  const compactEvery = options.compactEvery ?? DAY / 24;
+  const retention = options.retention ?? 90 * DAY;
+  const compactEvery = options.compactEvery ?? DAY;
   const pageSize = options.pageSize ?? 1000;
   const liveBytes = options.liveBytes ?? 16_384;
   const now = options.now ?? Date.now;
@@ -716,9 +719,13 @@ export function createSpace<C = void>(
     };
   })();
 
-  function sync(request: SyncRequest, context: C): SyncResponse {
+  function sync(
+    request: SyncRequest,
+    context: C,
+    loaded?: ReturnType<typeof loadSyncMeta>,
+  ): SyncResponse {
     return withTx(() => {
-      const syncMeta = loadSyncMeta();
+      const syncMeta = loaded ?? loadSyncMeta();
       const acked = Number(
         driver.exec("SELECT seq FROM _clients WHERE client = ?", [request.client])[0]?.seq ?? 0,
       );
@@ -866,6 +873,7 @@ export function createSpace<C = void>(
     return text.length > liveBytes ? null : text;
   };
   const shared = new WeakMap<Commit, string | null>();
+  const whole = new WeakMap<Commit, PulledRow[]>();
 
   function live(
     commit: Commit,
@@ -884,10 +892,15 @@ export function createSpace<C = void>(
       }
       return shared.get(commit) ?? nudge(head);
     }
-    // A view decides on whole rows, and a row the reader starts to see is one it does not hold.
-    const changed = commit.changes.flatMap(({ table, id, kind }) =>
-      current(tables.get(table)!, id, kind === "deleted" ? 1 : 0),
-    );
+    // A view decides on whole rows, and a row the reader starts to see is one it does not hold. They are read once
+    // for every socket the commit goes to.
+    let changed = whole.get(commit);
+    if (!changed) {
+      changed = commit.changes.flatMap(({ table, id, kind }) =>
+        current(tables.get(table)!, id, kind === "deleted" ? 1 : 0),
+      );
+      whole.set(commit, changed);
+    }
     const rows = filtered(
       view,
       view.expand ? [...changed, ...view.expand(changed)] : changed,
@@ -896,8 +909,11 @@ export function createSpace<C = void>(
     return fits({ head, from, rows }) ?? nudge(head);
   }
 
-  function greet(reader: LiveReader, context: C): string {
-    const { space: id, head, horizon } = loadSyncMeta();
+  const greet = (reader: LiveReader, context: C): string => withTx(() => greeting(reader, context));
+
+  function greeting(reader: LiveReader, context: C): string {
+    const loaded = loadSyncMeta();
+    const { space: id, head, horizon } = loaded;
     const { cursor } = reader;
     // A cursor from another space or below the horizon gets a snapshot, which the client asks for itself. So does one
     // far behind: no more rows changed than seqs went by, and reading many only to find them too large to send here
@@ -912,6 +928,7 @@ export function createSpace<C = void>(
       const response = sync(
         { protocol: 2, client: reader.client ?? "", cursor, writes: [], space: id, rev: reader.rev },
         context,
+        loaded,
       );
       if (!response.snapshot) {
         const { rows, patches } = response;
@@ -986,7 +1003,7 @@ export function createSpace<C = void>(
     space: spaceId,
     greet,
     live,
-    sync,
+    sync: (request, context) => sync(request, context),
     write,
     change: (fn) => withTx(() => fn(writer)),
     compact: () => withTx(() => compactNow()),

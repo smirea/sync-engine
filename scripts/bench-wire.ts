@@ -1,6 +1,7 @@
 /**
  * Measures what each sync operation costs end to end: HTTP requests and their body bytes (raw and gzipped, since the
  * edge compresses JSON responses), live-socket bytes, and the server's SQL statements, rows returned and rows changed.
+ * The rows Cloudflare bills, which count index entries, are measured under workerd by `scripts/bench-rows.ts`.
  * Two real sync clients talk to one in-process space through `handleSync` and a stub socket hub that sends what the
  * servers send: `bun scripts/bench-wire.ts [--json]`.
  */
@@ -185,7 +186,8 @@ const fetchStub = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const response = await handleSync(space, request);
   const body = await response.text();
   counters.responseBytes += bytes(body);
-  counters.responseGzip += Bun.gzipSync(body).length;
+  // A body gzip would make longer goes out as it is.
+  counters.responseGzip += Math.min(bytes(body), Bun.gzipSync(body).length);
   return new Response(body, { status: response.status, headers: response.headers });
 }) as typeof fetch;
 
@@ -347,7 +349,7 @@ if (Bun.argv.includes("--json")) {
 } else {
   const kb = (n: number) => (n < 2048 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`);
   console.log(
-    ["operation", "side", "requests", "request", "response", "gzipped", "socket", "sql", "rows read", "rows changed"].join(" | "),
+    ["operation", "side", "requests", "request", "response", "gzipped", "socket", "sql", "rows returned", "rows changed"].join(" | "),
   );
   for (const { operation, side, cost } of results) {
     console.log(
