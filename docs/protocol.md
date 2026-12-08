@@ -287,7 +287,7 @@ Two client rules keep a page of ids from ever meeting a client that does not hol
 
 ## Revision 2
 
-A client that sends `"rev": 2`, in its requests and in the query of its `/live` URL, says everything revision 1 says and two things more.
+A client that sends `"rev": 2`, in its requests and in the query of its `/live` URL, says everything revision 1 says and three things more.
 
 **It reads series.** A value of 256 characters or more that is a JSON array of number tuples, such as a day of `[second, heart rate]` samples, may be sent as an object in place of the string, in `rows`, in `packed` and in `patches`, in a response or a live message:
 
@@ -318,7 +318,9 @@ Samples at a steady interval become one number repeated, which compression on th
 
 A column may be an object instead of an array: `d` holds each distinct value once, in the order rows first hold it, and `i` holds one position in `d` per row. The server sends a column this way when every value in it is a string or null and the repeats come to more than 8 characters a row. Row `n` of the entry is the `n`th value of each column. A client that is sent columns of different lengths, another number of columns than `columns` names plus one, or a position `d` does not hold, fails that response. Live messages carry no `packed`.
 
-A client at revision 1 is sent series as text and packed rows by row, and a server older than revision 2 answers a revision 2 client as it answers revision 1. Requests carry text either way: a client does not know its server's revision before it is answered.
+**Its live messages leave out an empty `rows`.** A message with `from` and no `rows` holds none, as most do: a commit that only patched rows is `{"head": 58, "from": 57, "patches": [...]}`.
+
+A client at revision 1 is sent series as text, packed rows by row and `rows` in every live message that has `from`, and a server older than revision 2 answers a revision 2 client as it answers revision 1. Requests carry text either way: a client does not know its server's revision before it is answered.
 
 ## Live updates
 

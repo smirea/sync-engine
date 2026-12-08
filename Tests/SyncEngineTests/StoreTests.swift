@@ -403,6 +403,15 @@ import Testing
         #expect(try pool.read { try store.cursor($0) } == 6)
     }
 
+    @Test func aLiveMessageWithoutRowsIsItsPatchesAloneAndMovesTheCursor() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 5, rows: [Fixture.note("n1", title: "a")], space: "s"), store)
+        let message = try JSONDecoder().decode(LiveMessage.self, from: Data(#"{"head":6,"from":5,"patches":[{"table":"notes","id":"n1","values":{"stars":2}}]}"#.utf8))
+        #expect(try pool.write { try store.live(message, $0) } == true)
+        #expect(try pool.strings("SELECT id || ':' || stars FROM notes") == ["n1:2"])
+        #expect(try pool.read { try store.cursor($0) } == 6)
+    }
+
     @Test func aResponseThatLeavesOutWhatHoldsNoNewsReadsAsTheWholeResponse() throws {
         let terse = try JSONDecoder().decode(SyncResponse.self, from: Data(#"{"head":5,"acked":2,"rejected":[]}"#.utf8))
         #expect(terse == Fixture.response(head: 5, acked: 2))

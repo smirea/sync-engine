@@ -967,13 +967,15 @@ export function createSpace<C = void>(
   const encoder = new TextEncoder();
   const nudge = (head: number) => JSON.stringify({ head } satisfies LiveMessage);
   const fits = (message: LiveMessage, rev: number): string | null => {
+    const { rows, patches, ...rest } = message;
+    // A revision 2 reader takes `from` alone as changes; most messages are a patch and hold no rows.
     const text = JSON.stringify(
       rev < 2
         ? message
         : {
-            ...message,
-            ...(message.rows ? { rows: withSeries(message.rows) } : {}),
-            ...(message.patches ? { patches: withSeries(message.patches) } : {}),
+            ...rest,
+            ...(rows?.length ? { rows: withSeries(rows) } : {}),
+            ...(patches ? { patches: withSeries(patches) } : {}),
           },
     );
     // No text is shorter in bytes than in code units, so most messages that are too long are never encoded.

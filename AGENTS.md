@@ -12,7 +12,7 @@ Full rules in [`docs/decisions/workflow.md`](docs/decisions/workflow.md).
 - Never skip git hooks. Fix the failure instead.
 - Run only the relevant tests locally; CI runs the full suite.
 - `packages/client-web/web.test.ts` is the browser-runtime exception the `tests` skill allows: sync logic that runs only in a page, a worker and OPFS. It never drives UI, never runs in a hook, and runs as its own CI job (`bun run test:web`).
-- After a PR merges, bump the sync-engine pin in every repo that depends on it (today `a-better-me`: `bun.lock` and `Package.resolved`). Commit the bump straight to that repo's `master`; open a PR there only when the merge broke the protocol, an API or a schema consumers use.
+- After a PR merges, bump the sync-engine pin in every repo that depends on it. Today: `bun.lock` in `a-better-me`, `velocipod` and `ShopALotl` (`bun update sync-engine`; their Swift packages follow `master` and their `Package.resolved` is not tracked), and `package.json`, `bun.lock` and `Package.resolved` in `procrastimate`. Commit the bump straight to that repo's `master`; open a PR there only when the merge broke the protocol, an API or a schema consumers use, or when the repo's own rules ask for one, as `procrastimate`'s do.
 
 # Durable Object & SQLite rules
 

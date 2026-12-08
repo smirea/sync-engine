@@ -1270,6 +1270,18 @@ describe("live changes", () => {
     expect(b.rows().find((note) => note.id === "n1")!.body).toBe(series);
   });
 
+  test("a commit that is only patches is sent to a revision 2 socket without the empty list of rows a revision 1 socket is sent, and applies the same", () => {
+    const { server, a, b, commits } = live();
+    update(a, "n1", "title", "edited");
+    a.sync();
+    const sent = (rev: number) =>
+      JSON.parse(server.live(commits.at(-1)!, { rev, client: "reader" })!) as LiveMessage;
+    expect(sent(1).rows).toEqual([]);
+    expect(sent(2)).toEqual({ head: sent(1).head, from: sent(1).from, patches: sent(1).patches });
+    expect([...b.client.live(fromLive(sent(2)))!]).toEqual(["notes"]);
+    expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
   test("a reader at the head a commit started from takes its changes and holds what the server holds", () => {
     const { server, a, b, last } = live();
     update(a, "n1", "title", "edited");
