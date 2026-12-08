@@ -189,6 +189,24 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       }
       // The push that carried every edit an older build left waiting was answered, with its echo.
       if (acked > 0 && meta("rev") === undefined) setMeta("rev", CLIENT_REV);
+      const kept = (response.held ?? []).flatMap(({ table, ids }) =>
+        tables.has(table) ? [{ table, ids: JSON.stringify(ids) }] : [],
+      );
+      const lacking = kept.some(
+        ({ table, ids }) =>
+          driver.exec(
+            `SELECT 1 FROM json_each(?) WHERE value NOT IN (SELECT id FROM ${table}) AND value NOT IN (SELECT id FROM _outbox WHERE "table" = ?) LIMIT 1`,
+            [ids, table],
+          ).length > 0,
+      );
+      if (lacking) {
+        // The server left out a row it took this client to hold. Nothing it left out is trusted then: the snapshot
+        // starts over from cursor 0, which brings every row, and the writes just sent go again as replays.
+        setMeta("cursor", 0);
+        dropMeta("after", "snapshot_head", "refresh");
+        driver.exec("DELETE FROM _seen");
+        return { tables: touched, more: true };
+      }
       // An answer that changes no row writes nothing but what it moves: no trigger guard, and no `seen` below.
       const writes =
         response.rows.length > 0 ||
@@ -210,6 +228,16 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       if (full && refreshing) dropMeta("refresh");
       const first = (full && !progress) || (scoped && !refreshing?.after);
       if (first) driver.exec("DELETE FROM _seen");
+      // Only a snapshot that says so with `held` leaves out rows this client holds, and it counts on the cursor it
+      // was asked at. The pages of any other are asked for at cursor 0, so none of them is answered that way.
+      if (full && first && response.next && !response.held && Number(meta("cursor")) !== 0)
+        setMeta("cursor", 0);
+      for (const { table, ids } of kept) {
+        driver.exec('INSERT OR IGNORE INTO _seen ("table", id) SELECT ?, value FROM json_each(?)', [
+          table,
+          ids,
+        ]);
+      }
       if (response.snapshot && !first) {
         // The page of a row pushed with a later page may already have gone by, so the snapshot's silence is no
         // verdict on it. A write that landed did so after the cursor this snapshot ends on, and the next delta
@@ -375,8 +403,11 @@ export function createClient(driver: SqlDriver, schema: Schema): Client {
       driver.transaction(() => {
         const grown = migrate(driver, schema, "client");
         driver.exec(SEEN_DDL);
+        const older = meta("rev") === undefined;
         start();
         const paging = snapshot() !== null;
+        // A build from before revisions kept its cursor through a snapshot, whatever made the server send one.
+        if (paging && older) setMeta("cursor", 0);
         const pulling = refresh();
         // Pages another engine version applied are not in `_seen`, so the last page would take their rows for
         // rows the server lacks: a snapshot starts over, and a refresh starts its pages over.

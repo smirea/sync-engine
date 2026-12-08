@@ -177,6 +177,39 @@ import Testing
         #expect(try pool.strings("SELECT id FROM tags") == ["t2"])
     }
 
+    @Test func rowsASnapshotNamesOnlyByIdAreKeptAndTheRowsItDoesNotNameGoWithItsLastPage() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 3, rows: [Fixture.note("n1", title: "a"), Fixture.note("n2", title: "b"), Fixture.note("n3", title: "c"), Fixture.tag("t1")]), store)
+        let first = Fixture.response(head: 8, snapshot: true, rows: [Fixture.note("n3", title: "changed")], next: After(table: "notes", id: "n3"), held: [HeldRows(table: "notes", ids: ["n1"])])
+        #expect(try pool.apply(first, store))
+        #expect(try pool.read { try store.cursor($0) } == 3)
+        try pool.apply(Fixture.response(head: 8, snapshot: true, held: [HeldRows(table: "tags", ids: ["t1"])]), store)
+        #expect(try pool.strings("SELECT id || ':' || title FROM notes ORDER BY id") == ["n1:a", "n3:changed"])
+        #expect(try pool.strings("SELECT id FROM tags") == ["t1"])
+        #expect(try pool.read { try store.cursor($0) } == 8)
+        #expect(try pool.outbox().isEmpty)
+    }
+
+    @Test func aStoreThatLacksARowItWasSentOnlyTheIdOfTakesTheSnapshotAgainFromCursor0() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 3, rows: [Fixture.note("n1", title: "a")]), store)
+        let page = Fixture.response(head: 8, snapshot: true, next: After(table: "notes", id: "n2"), held: [HeldRows(table: "notes", ids: ["n1", "n2"])])
+        #expect(try pool.apply(page, store))
+        let request = try pool.read { try store.request(client: "c", writes: [], $0) }
+        #expect(request.cursor == 0)
+        #expect(request.after == nil)
+        #expect(try pool.strings("SELECT id FROM notes") == ["n1"])
+    }
+
+    @Test func aSnapshotThatBringsEveryRowIsPagedAtCursor0SoNoneOfItsPagesLeavesARowOut() throws {
+        let (pool, store) = try Fixture.migratedPool()
+        try pool.apply(Fixture.response(head: 3, rows: [Fixture.note("n1", title: "a")]), store)
+        try pool.apply(Fixture.response(head: 8, snapshot: true, rows: [Fixture.note("n1", title: "a")], next: After(table: "notes", id: "n1")), store)
+        let request = try pool.read { try store.request(client: "c", writes: [], $0) }
+        #expect(request.cursor == 0)
+        #expect(request.after == After(table: "notes", id: "n1"))
+    }
+
     @Test func aRowPushedWhileASnapshotIsPagingStaysWhenItsLastPageLands() throws {
         let (pool, store) = try Fixture.migratedPool()
         try pool.apply(Fixture.response(head: 8, snapshot: true, rows: [Fixture.note("n3", title: "c")], next: After(table: "notes", id: "n3")), store)
@@ -359,6 +392,16 @@ import Testing
         #expect(terse == Fixture.response(head: 5, acked: 2))
         let whole = try JSONDecoder().decode(SyncResponse.self, from: JSONEncoder().encode(Fixture.response(head: 5, acked: 2, space: "s")))
         #expect(whole == Fixture.response(head: 5, acked: 2, space: "s"))
+    }
+
+    @Test func rowsSentAsArraysUnderTheirColumnNamesReadAsTheRowsBesideTheOnesSentWhole() throws {
+        let body = #"{"head":5,"acked":0,"rejected":[],"snapshot":true,"rows":[{"table":"notes","id":"n9","deleted":1}],"packed":[{"table":"notes","columns":["title","stars"],"rows":[["n1","a",1],["n2","b",null]]}]}"#
+        let response = try JSONDecoder().decode(SyncResponse.self, from: Data(body.utf8))
+        #expect(response.rows == [
+            Fixture.tombstone("notes", "n9"),
+            PulledRow(table: "notes", id: "n1", deleted: 0, values: ["title": .string("a"), "stars": .integer(1)]),
+            PulledRow(table: "notes", id: "n2", deleted: 0, values: ["title": .string("b"), "stars": .null]),
+        ])
     }
 
     @Test func anUnchangedPulledRowIsNotRewrittenAndAChangedOneIs() throws {

@@ -293,7 +293,7 @@ public final class SyncClient {
                 pending = unsent
                 let refused = response.rejected.map { SyncRejection(table: $0.table, id: $0.id, reason: $0.reason) }
                 if !refused.isEmpty { rejected = Array((refused + rejected).prefix(20)) }
-                snapshotRows = paging ? (snapshotRows ?? 0) + response.rows.count : nil
+                snapshotRows = paging ? (snapshotRows ?? 0) + response.rows.count + (response.held ?? []).reduce(0) { $0 + $1.ids.count } : nil
                 needsRefresh = refreshing
                 if appliedSpace != spaceID { liveHead = 0 }
                 spaceID = appliedSpace

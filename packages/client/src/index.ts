@@ -8,6 +8,7 @@ import {
   type Schema,
   type SqlDriver,
   type SyncResponse,
+  type TerseResponse,
   type Write,
 } from "../../core/src/index.ts";
 
@@ -257,7 +258,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     const cooldownUntil = parseCooldownUntil(reply, now(), jitter());
     if (cooldownUntil !== null) throw new QuotaCooldownError(cooldownUntil, now());
     if (!reply.ok) throw new Error(`sync failed with ${reply.status}: ${await reply.text()}`);
-    return fromTerse((await reply.json()) as Partial<SyncResponse>);
+    return fromTerse((await reply.json()) as TerseResponse);
   }
 
   async function once(): Promise<SyncResponse> {
@@ -277,7 +278,11 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         for (const table of applied.tables) touched.add(table);
         more = applied.more;
         batch = { writes: [], acked: 0 };
-        snapshotRows = core.snapshot() ? snapshotRows + response.rows.length : 0;
+        snapshotRows = core.snapshot()
+          ? snapshotRows +
+            response.rows.length +
+            (response.held ?? []).reduce((sum, { ids }) => sum + ids.length, 0)
+          : 0;
       } while (more);
       lastError = null;
       unauthorized = false;

@@ -8,6 +8,7 @@ import {
 import { rowKey, upsert } from "./sql.ts";
 import type {
   After,
+  HeldRows,
   Column,
   LiveMessage,
   LiveReader,
@@ -223,6 +224,8 @@ const GREETED_SEQS = 128;
 /** How far `_meta.head` is set ahead of the head each time the head reaches it: one row written per this many seqs. */
 const HEAD_RESERVE = 64;
 type Scope = { table: Table; only?: Values };
+/** A row of a snapshot page the reader already holds as it is. */
+type Held = { table: string; id: string; held: true };
 type Tracked = {
   table: string;
   id: string;
@@ -486,13 +489,23 @@ export function createSpace<C = void>(
     after: After | null,
     limit: number | null,
     view?: View,
-  ): { rows: PulledRow[]; patches: PatchedRow[]; next: After | null } {
-    const items: (PulledRow | PatchedRow)[] = [];
-    const split = (next: After | null) => ({
-      rows: items.filter((item): item is PulledRow => "deleted" in item),
-      patches: items.filter((item): item is PatchedRow => !("deleted" in item)),
-      next,
-    });
+    since?: number,
+  ): { rows: PulledRow[]; patches: PatchedRow[]; held: HeldRows[]; next: After | null } {
+    const items: (PulledRow | PatchedRow | Held)[] = [];
+    const split = (next: After | null) => {
+      const held: HeldRows[] = [];
+      for (const item of items) {
+        if (!("held" in item)) continue;
+        if (held.at(-1)?.table === item.table) held.at(-1)!.ids.push(item.id);
+        else held.push({ table: item.table, ids: [item.id] });
+      }
+      return {
+        rows: items.filter((item): item is PulledRow => "deleted" in item),
+        patches: items.filter((item): item is PatchedRow => "values" in item && !("deleted" in item)),
+        held,
+        next,
+      };
+    };
     const found = after ? scope.findIndex(({ table }) => table.name === after.table) : -1;
     const start = Math.max(0, found);
     for (let i = start; i < scope.length; i++) {
@@ -503,14 +516,23 @@ export function createSpace<C = void>(
         ...(names ? [`(${names.map((c) => `${c.name} IS NOT ?`).join(" OR ")})`] : []),
         ...(after && i === found ? ["id > ?"] : []),
       ];
-      const sql = `SELECT ${columnList(table)} FROM ${table.name}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`;
+      const own = (name: string) => `${table.name}.${name}`;
+      // Each row with the seq of its last change, read by the key of both tables.
+      const sql =
+        since === undefined
+          ? `SELECT ${columnList(table)} FROM ${table.name}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`
+          : `SELECT ${table.columns.map((c) => own(c.name)).join(", ")}, _changes.seq AS changed_seq FROM ${table.name} LEFT JOIN _changes ON _changes."table" = ? AND _changes.id = ${own("id")}${after && i === found ? ` WHERE ${own("id")} > ?` : ""} ORDER BY ${own("id")} LIMIT ?`;
       const params = [
+        ...(since === undefined ? [] : [table.name]),
         ...(names?.map((c) => only![c.name]!) ?? []),
         ...(after && i === found ? [after.id] : []),
         limit === null ? -1 : limit + 1 - items.length,
       ];
       for (const row of driver.exec(sql, params)) {
-        if (!names) items.push(liveRow(table, row));
+        // A row with no entry in `_changes` was put there by something other than a write, so it goes whole.
+        if (since !== undefined && row.changed_seq !== null && Number(row.changed_seq) <= since)
+          items.push({ table: table.name, id: String(row.id), held: true });
+        else if (!names) items.push(liveRow(table, row));
         else if (!view || view.sees(table.name, wire(table, row))) {
           items.push({
             table: table.name,
@@ -593,9 +615,13 @@ export function createSpace<C = void>(
     )[0]?.seq;
     let horizon = currentHorizon ?? meta("horizon");
     if (expired !== null && expired !== undefined) {
+      // A horizon compaction did not leave was moved by the app, as after a restore, to send every reader below it
+      // the rows whole. Those readers still get them once compaction moves the horizon on.
+      if (meta("compacted_to") !== horizon) setMeta("lean_from", horizon);
       horizon = Math.max(horizon, Number(expired));
       driver.exec("DELETE FROM _changes WHERE deleted = 1 AND deleted_at < ?", [cutoff]);
       setMeta("horizon", horizon);
+      setMeta("compacted_to", horizon);
       if (txDepth > 0 && txHead !== null) txHorizon = horizon;
     }
     setMeta("compacted_at", at);
@@ -820,6 +846,21 @@ export function createSpace<C = void>(
           .filter((table) => refresh.tables.includes(table.name))
           .map((table) => ({ table, only: refresh.columns?.[table.name] }));
       const snapshotting = full || scope !== undefined;
+      // A reader below the horizon missed tombstones that are gone, and nothing else: every row changed since its
+      // cursor still says so in `_changes`. So it is sent those rows, and of every other row only the id, which
+      // tells it what to keep. That holds only for a cursor of this space that compaction alone left behind, and
+      // without a view, which can show a reader a row that did not change.
+      const lean =
+        full &&
+        rev >= 1 &&
+        !foreign &&
+        !hooks.view &&
+        request.protocol === 2 &&
+        request.refresh === undefined &&
+        request.cursor > 0 &&
+        request.cursor < syncMeta.horizon &&
+        meta("compacted_to") === syncMeta.horizon &&
+        request.cursor >= meta("lean_from");
 
       // Empty pull at current head: no writes arrived and no row in `_changes` has `seq > head`, so skip both
       // `_changes` and the app view hook while preserving the client's real `acked` and periodic compaction.
@@ -844,12 +885,19 @@ export function createSpace<C = void>(
       const caughtUp = rev >= 1 && !snapshotting && request.cursor === syncMeta.head && !txLost;
       const quiet = (change: Tracked) =>
         change.echo === ECHO_NONE && !repairedKeys.has(rowKey(change.table, change.id));
-      let page: { rows: PulledRow[]; patches?: PatchedRow[]; next: After | null };
+      let page: { rows: PulledRow[]; patches?: PatchedRow[]; held?: HeldRows[]; next: After | null };
       let patches: PatchedRow[] = [];
       if (scope) {
         page = snapshot(scope, refresh!.after ?? null, pageSize, view);
         patches = page.patches!;
-      } else if (full) page = snapshot(everything, after, paged ? pageSize : null);
+      } else if (full)
+        page = snapshot(
+          everything,
+          after,
+          paged ? pageSize : null,
+          undefined,
+          lean ? request.cursor : undefined,
+        );
       else if (caughtUp && !view) {
         const changes = [...txChanges.values()].filter(
           (change) => !quiet(change) && !repairedKeys.has(rowKey(change.table, change.id)),
@@ -889,6 +937,8 @@ export function createSpace<C = void>(
       // The tables this page holds whole. Of one refreshed by column the reader keeps every row it has.
       if (scope) response.tables = scope.filter(({ only }) => !only).map(({ table }) => table.name);
       if (patches.length) response.patches = patches;
+      // Sent also when empty: it is how the reader knows the page left out the rows it holds.
+      if (lean) response.held = page.held ?? [];
       if (now() - syncMeta.compactedAt > compactEvery) compactNow(syncMeta.horizon);
       return response;
     });
@@ -1021,7 +1071,7 @@ export function createSpace<C = void>(
         migrate(driver, schema, "server");
         migrateServerEngine(driver, now());
         driver.exec(
-          "INSERT OR IGNORE INTO _meta (key, value) VALUES ('head', 0), ('horizon', 0), ('compacted_at', 0)",
+          "INSERT OR IGNORE INTO _meta (key, value) VALUES ('head', 0), ('horizon', 0), ('compacted_at', 0), ('compacted_to', 0), ('lean_from', 0)",
         );
         driver.exec("INSERT OR IGNORE INTO _meta (key, value) VALUES ('space', ?)", [
           crypto.randomUUID(),

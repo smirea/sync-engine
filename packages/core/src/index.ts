@@ -36,4 +36,5 @@ export {
   SyncRequestSchema,
   terse,
   withBearer,
+  type TerseResponse,
 } from "./http.ts";

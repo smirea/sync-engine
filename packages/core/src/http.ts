@@ -1,6 +1,14 @@
 import { z } from "zod";
 import type { Space } from "./space.ts";
-import type { LiveReader, SyncRequest, SyncResponse } from "./types.ts";
+import { rowKey } from "./sql.ts";
+import type {
+  LiveReader,
+  PackedRows,
+  PulledRow,
+  SyncRequest,
+  SyncResponse,
+  Value,
+} from "./types.ts";
 
 const ValueSchema = z.union([z.string(), z.number(), z.null()]);
 const ValuesSchema = z.record(z.string(), ValueSchema);
@@ -65,30 +73,69 @@ export async function handleSync<C = void>(
   );
 }
 
+/** A response on the wire to a revision 1 client: `packed` holds rows that `rows` then leaves out. */
+export type TerseResponse = Partial<SyncResponse> & { packed?: PackedRows[] };
+
 /**
  * The response as a revision 1 client is sent it: what holds no news is left out, and `fromTerse` puts it back. Most
  * responses answer a push or an empty pull, where this is all but `head` and `acked`.
  */
-export function terse(response: SyncResponse, space: string | undefined): Partial<SyncResponse> {
+export function terse(response: SyncResponse, space: string | undefined): TerseResponse {
   const { snapshot, rows, next, space: own, ...rest } = response;
+  const { packed, loose } = pack(rows);
   return {
     ...rest,
     ...(snapshot ? { snapshot } : {}),
-    ...(rows.length ? { rows } : {}),
+    ...(loose.length ? { rows: loose } : {}),
+    ...(packed.length ? { packed } : {}),
     ...(next ? { next } : {}),
     ...(own !== undefined && own !== space ? { space: own } : {}),
   };
 }
 
+/**
+ * Live rows of one table that carry the same columns go out as arrays, with the table and the column names said once:
+ * a page of small rows is half names otherwise. Rows are applied in order, so a response that names a row twice
+ * stays as it is.
+ */
+function pack(rows: PulledRow[]): { packed: PackedRows[]; loose: PulledRow[] } {
+  const groups = new Map<string, PackedRows>();
+  const group = new Map<PulledRow, PackedRows>();
+  const keys = new Set<string>();
+  for (const row of rows) {
+    keys.add(rowKey(row.table, row.id));
+    if (row.deleted) continue;
+    const columns = Object.keys(row.values);
+    const shape = [row.table, ...columns].join("\u0000");
+    if (!groups.has(shape)) groups.set(shape, { table: row.table, columns, rows: [] });
+    const packed = groups.get(shape)!;
+    packed.rows.push([row.id, ...columns.map((name) => row.values[name]!)]);
+    group.set(row, packed);
+  }
+  if (keys.size !== rows.length) return { packed: [], loose: rows };
+  return {
+    packed: [...groups.values()].filter((packed) => packed.rows.length > 1),
+    loose: rows.filter((row) => (group.get(row)?.rows.length ?? 0) < 2),
+  };
+}
+
+const unpack = ({ table, columns, rows }: PackedRows): PulledRow[] =>
+  rows.map(([id, ...values]) => ({
+    table,
+    id: String(id),
+    deleted: 0,
+    values: Object.fromEntries(columns.map((name, i) => [name, (values[i] ?? null) as Value])),
+  }));
+
 /** A response as it was before `terse`, for a client to read whichever server sent it. */
-export const fromTerse = (response: Partial<SyncResponse>): SyncResponse => ({
+export const fromTerse = ({ packed, ...response }: TerseResponse): SyncResponse => ({
   head: 0,
   acked: 0,
   rejected: [],
   snapshot: false,
-  rows: [],
   next: null,
   ...response,
+  rows: [...(response.rows ?? []), ...(packed ?? []).flatMap(unpack)],
 });
 
 export const LIVE_PROTOCOL = "sync-engine.v1";

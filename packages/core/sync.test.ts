@@ -547,7 +547,7 @@ describe("protocol amendments", () => {
 describe("protocol 2", () => {
   const ids = (response: SyncResponse) => response.rows.map((r) => r.id);
 
-  test("a cursor behind the compaction horizon gets a snapshot that converges, and one at the horizon a delta", () => {
+  test("a cursor behind the compaction horizon is sent the rows changed since it and only the ids of the rest, and one at the horizon a delta", () => {
     let clock = 1000;
     const { server, a, b } = setup(schema, { now: () => clock, retention: 100, compactEvery: 10 });
     insert(a, "n1", "one");
@@ -569,10 +569,8 @@ describe("protocol 2", () => {
       acked: 0,
       rejected: [],
       snapshot: true,
-      rows: [
-        { table: "notes", id: "n2", deleted: 0, values: sent("two") },
-        { table: "notes", id: "n3", deleted: 0, values: sent("three") },
-      ],
+      rows: [{ table: "notes", id: "n3", deleted: 0, values: sent("three") }],
+      held: [{ table: "notes", ids: ["n2"] }],
       next: null,
     });
     expect(b.rows()).toEqual([row("n2", "two"), row("n3", "three")]);
@@ -583,6 +581,101 @@ describe("protocol 2", () => {
       snapshot: false,
       ids: ["n3"],
     });
+  });
+
+  /** Six notes both devices hold, then a delete b misses whose tombstone compaction drops: b is below the horizon. */
+  function behind(options: SpaceOptions = {}) {
+    let clock = 1000;
+    const peers = setup(schema, { now: () => clock, retention: 100, compactEvery: 10, ...options });
+    const { server, a, b } = peers;
+    for (let i = 1; i <= 6; i++) insert(a, `n${i}`, `note ${i}`);
+    a.sync();
+    b.sync();
+    a.db.exec("DELETE FROM notes WHERE id = 'n2'");
+    a.sync();
+    clock = 1200;
+    update(a, "n4", "title", "edited");
+    a.sync();
+    expect(server.compact()).toBe(7);
+    return { ...peers, tick: () => (clock += 200) };
+  }
+  const page = (server: Space, peer: Peer) => {
+    const response = server.sync(peer.client.request([]));
+    peer.client.apply(response, 0);
+    return response;
+  };
+
+  test("a reader below the horizon keeps the rows it is sent the ids of over pages, with a pending edit and a write between pages", () => {
+    const { server, a, b } = behind({ pageSize: 2 });
+    update(b, "n1", "body", "mine");
+    const first = page(server, b);
+    expect(first.held).toEqual([{ table: "notes", ids: ["n1", "n3"] }]);
+    expect(first.rows).toEqual([]);
+    update(a, "n1", "title", "late");
+    a.db.exec("DELETE FROM notes WHERE id = 'n6'");
+    a.sync();
+    const second = page(server, b);
+    expect(second.held).toEqual([{ table: "notes", ids: ["n5"] }]);
+    expect(ids(second)).toEqual(["n4"]);
+    b.sync();
+    b.sync();
+    expect(b.rows()).toEqual(server.dump().notes!);
+    expect(b.rows().map((note) => note.id)).toEqual(["n1", "n3", "n4", "n5"]);
+    expect(b.rows()[0]).toMatchObject({ title: "late", body: "mine" });
+  });
+
+  test("a horizon the app moved by hand sends every reader below it the rows whole, also after compaction moves it on", () => {
+    const { server, serverDb, a, b, tick } = behind();
+    serverDb.exec("UPDATE _meta SET value = 100 WHERE key IN ('head', 'horizon')");
+    const forced = server.sync(b.client.request([]));
+    expect(forced.held).toBeUndefined();
+    expect(ids(forced)).toEqual(["n1", "n3", "n4", "n5", "n6"]);
+    const c = setup(schema).a;
+    c.client.apply(server.sync(c.client.request([])), 0);
+    expect(c.client.cursor()).toBe(100);
+    a.sync();
+    a.db.exec("DELETE FROM notes WHERE id = 'n6'");
+    a.sync();
+    tick();
+    expect(server.compact()).toBe(101);
+    expect(server.sync(b.client.request([])).held).toBeUndefined();
+    expect(server.sync(c.client.request([])).held).toEqual([
+      { table: "notes", ids: ["n1", "n3", "n4", "n5"] },
+    ]);
+  });
+
+  test("a reader below the horizon of a space with a view is sent the rows whole, since a view can show it a row that did not change", () => {
+    const { server, b } = behind({ hooks: { view: () => ({ sees: () => true }) } });
+    const response = server.sync(b.client.request([]));
+    expect(response.held).toBeUndefined();
+    expect(ids(response)).toEqual(["n1", "n3", "n4", "n5", "n6"]);
+  });
+
+  test("a client that lacks a row it was sent only the id of takes the snapshot again from cursor 0", () => {
+    const { server, b } = behind();
+    b.db.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 1)");
+    b.db.exec("DELETE FROM notes WHERE id = 'n5'");
+    b.db.exec("INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 0)");
+    const { more } = b.client.apply(server.sync(b.client.request([])), 0);
+    expect(more).toBe(true);
+    expect(b.client.request([]).cursor).toBe(0);
+    b.sync();
+    expect(b.rows()).toEqual(server.dump().notes!);
+  });
+
+  test("a snapshot that brings every row is paged at cursor 0, so none of its pages leaves a row out", () => {
+    const { server, b } = behind({ pageSize: 2 });
+    const other = setup(schema, { pageSize: 2 });
+    for (let i = 1; i <= 5; i++) insert(other.a, `n${i}`, "another space's");
+    other.a.sync();
+    expect(b.client.request([]).cursor).toBe(6);
+    const first = other.server.sync(b.client.request([]));
+    b.client.apply(first, 0);
+    expect(first.held).toBeUndefined();
+    expect(b.client.request([]).cursor).toBe(0);
+    syncPages(other.server, b.client, { writes: [], acked: 0 });
+    expect(b.rows()).toEqual(other.server.dump().notes!);
+    expect(server.head()).toBe(8);
   });
 
   test("a pageSize-2 snapshot over 7 rows converges, with a write between pages and a crash between pages", () => {

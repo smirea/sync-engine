@@ -7,7 +7,10 @@ import {
   defineSchema,
   fromTerse,
   handleSync,
+  terse,
   withBearer,
+  type PulledRow,
+  type SyncResponse,
 } from "./src/index.ts";
 
 const schema = defineSchema({
@@ -62,6 +65,57 @@ describe("handleSync", () => {
       rows: [],
       next: null,
     });
+  });
+
+  test("rows of one table with the same columns are sent as arrays under their column names, and read back as the rows", async () => {
+    const page = await (
+      await post(
+        JSON.stringify({ protocol: 2, client: "new", cursor: 0, writes: [], space: "", rev: 1 }),
+      )
+    ).json();
+    expect(page).toEqual({
+      head: space.head(),
+      acked: 0,
+      rejected: [],
+      snapshot: true,
+      space: space.space(),
+      packed: [
+        {
+          table: "notes",
+          columns: ["n"],
+          rows: [
+            ["n1", 2],
+            ["n2", 1],
+          ],
+        },
+      ],
+    });
+    expect(fromTerse(page).rows).toEqual([
+      { table: "notes", id: "n1", deleted: 0, values: { n: 2 } },
+      { table: "notes", id: "n2", deleted: 0, values: { n: 1 } },
+    ]);
+  });
+
+  test("a response that names a row twice, a lone row and a tombstone are sent as rows, in their order", () => {
+    const live = (id: string, n: number) =>
+      ({ table: "notes", id, deleted: 0, values: { n } }) as const;
+    const response = (rows: PulledRow[]): SyncResponse => ({
+      head: 9,
+      acked: 0,
+      rejected: [],
+      snapshot: false,
+      rows,
+      next: null,
+    });
+    const twice = [live("a", 1), live("b", 1), live("a", 2)];
+    expect(terse(response(twice), undefined)).toEqual({ head: 9, acked: 0, rejected: [], rows: twice });
+    const mixed = [live("a", 1), { table: "notes", id: "b", deleted: 1 } as const];
+    expect(terse(response(mixed), undefined).rows).toEqual(mixed);
+    expect(fromTerse(terse(response([live("a", 1), mixed[1]!, live("c", 3)]), undefined)).rows).toEqual([
+      mixed[1]!,
+      live("a", 1),
+      live("c", 3),
+    ]);
   });
 
   test("426 for another protocol, before the shape is checked", async () => {

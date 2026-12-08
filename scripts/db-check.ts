@@ -116,6 +116,12 @@ const HOT_QUERIES: QueryCheck[] = [
     mustInclude: [byKey("items")],
   },
   {
+    name: "snapshot page for a reader below the horizon: each row with the seq of its last change",
+    sql: 'SELECT items.id, items.name, items.qty, _changes.seq AS changed_seq FROM items LEFT JOIN _changes ON _changes."table" = ? AND _changes.id = items.id WHERE items.id > ? ORDER BY items.id LIMIT ?',
+    params: ["items", "a", 1000],
+    mustInclude: [byKey("items"), byKey("_changes")],
+  },
+  {
     name: "snapshot page ordered by id",
     sql: "SELECT id, name, qty FROM items WHERE id > ? ORDER BY id LIMIT ?",
     params: ["a", 1000],

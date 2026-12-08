@@ -70,8 +70,11 @@ struct SyncStore: Sendable {
         // The store's own table, which no generated statement names: an app pins the generator and this package
         // separately, so DDL the generator had to emit could be missing under a newer store.
         try db.execute(sql: "CREATE TABLE IF NOT EXISTS _seen (\"table\" TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (\"table\", id)) WITHOUT ROWID")
+        let older = try Bool.fetchOne(db, sql: "SELECT NOT EXISTS (SELECT 1 FROM _meta WHERE key = 'rev')") == true
         try start(db)
         let paging = try snapshot(db) != nil
+        // A build from before revisions kept its cursor through a snapshot, whatever made the server send one.
+        if paging, older { try db.execute(sql: "UPDATE _meta SET value = 0 WHERE key = 'cursor'") }
         let pulling = try refresh(db)
         // Pages another engine version applied are not in `_seen`, so the last page would take their rows for rows the
         // server lacks: a snapshot starts over, and a refresh starts its pages over.
@@ -299,6 +302,19 @@ struct SyncStore: Sendable {
     func apply(_ response: SyncResponse, acked: Int? = nil, strict: Bool = false, _ db: Database) throws -> Bool {
         let acked = acked ?? response.acked
         let patches = response.patches ?? []
+        let kept = (response.held ?? []).filter { tables[$0.table] != nil }
+        for group in kept {
+            let present = try db.cachedStatement(sql: "SELECT EXISTS (SELECT 1 FROM \"\(group.table)\" WHERE id = ?) OR EXISTS (SELECT 1 FROM _outbox WHERE \"table\" = ? AND id = ?)")
+            for id in group.ids where try Bool.fetchOne(present, arguments: [id, group.table, id]) != true {
+                // The server left out a row it took this store to hold. Nothing it left out is trusted then: the
+                // snapshot starts over from cursor 0, which brings every row, and the writes just sent go again as
+                // replays.
+                try db.execute(sql: "UPDATE _meta SET value = 0 WHERE key = 'cursor'")
+                try db.execute(sql: "DELETE FROM _meta WHERE key IN ('after', 'snapshot_head', 'refresh')")
+                try db.execute(sql: "DELETE FROM _seen")
+                return true
+            }
+        }
         // An answer that changes no row writes nothing but what it moves: no trigger guard, and no `seen` below.
         let writes = !response.rows.isEmpty || !patches.isEmpty || (response.snapshot && response.next == nil)
         if writes { try db.execute(sql: "INSERT OR REPLACE INTO _meta (key, value) VALUES ('applying', 1)") }
@@ -318,6 +334,15 @@ struct SyncStore: Sendable {
         if full, refreshing != nil { try db.execute(sql: "DELETE FROM _meta WHERE key = 'refresh'") }
         let first = (full && progress == nil) || (scoped && refreshing?.after == nil)
         if first { try db.execute(sql: "DELETE FROM _seen") }
+        // Only a snapshot that says so with `held` leaves out rows this store holds, and it counts on the cursor it was
+        // asked at. The pages of any other are asked for at cursor 0, so none of them is answered that way.
+        if full, first, response.next != nil, response.held == nil, try cursor(db) != 0 {
+            try db.execute(sql: "UPDATE _meta SET value = 0 WHERE key = 'cursor'")
+        }
+        for group in kept {
+            let seen = try db.cachedStatement(sql: "INSERT OR IGNORE INTO _seen (\"table\", id) VALUES (?, ?)")
+            for id in group.ids { try seen.execute(arguments: [group.table, id]) }
+        }
         if response.snapshot, !first {
             // The page of a row pushed with a later page may already have gone by, so the snapshot's silence is no verdict
             // on it. A write that landed did so after the cursor this snapshot ends on, and the next delta says what

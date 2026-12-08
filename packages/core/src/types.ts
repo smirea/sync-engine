@@ -49,6 +49,10 @@ export type PulledRow =
   | { table: string; id: string; deleted: 1 };
 /** Columns of a row the reader already holds: only these changed. Sent only to a reader at revision 1 or later. */
 export type PatchedRow = { table: string; id: string; values: Values };
+/** Rows of a snapshot page the reader holds as they are, by id: it keeps them, and they are not sent again. */
+export type HeldRows = { table: string; ids: string[] };
+/** Rows of one table that carry the same columns, as arrays: the id, then each column's value in `columns` order. */
+export type PackedRows = { table: string; columns: string[]; rows: Value[][] };
 export type SyncResponse = {
   head: number;
   acked: number;
@@ -63,6 +67,11 @@ export type SyncResponse = {
   tables?: string[];
   /** Revision 1 only, and left out when empty. */
   patches?: PatchedRow[];
+  /**
+   * Revision 1 only, on the pages of a full snapshot answered to a cursor below the horizon: the rows that did not
+   * change since that cursor. Present, also when empty, on every such page.
+   */
+  held?: HeldRows[];
 };
 
 /**

@@ -91,6 +91,26 @@ struct PatchedRow: Codable, Equatable, Sendable {
     let values: [String: JSONValue]
 }
 
+/// Rows of a snapshot page the reader holds as they are, by id: it keeps them, and they are not sent again.
+struct HeldRows: Codable, Equatable, Sendable {
+    let table: String
+    let ids: [String]
+}
+
+/// Rows of one table that carry the same columns, as arrays: the id, then each column's value in `columns` order.
+private struct PackedRows: Decodable {
+    let table: String
+    let columns: [String]
+    let rows: [[JSONValue]]
+
+    var pulled: [PulledRow] {
+        rows.compactMap { row in
+            guard case .string(let id)? = row.first else { return nil }
+            return PulledRow(table: table, id: id, deleted: 0, values: Dictionary(zip(columns, row.dropFirst()), uniquingKeysWith: { $1 }))
+        }
+    }
+}
+
 struct SyncResponse: Encodable, Equatable, Sendable {
     let head: Int
     let acked: Int
@@ -103,21 +123,29 @@ struct SyncResponse: Encodable, Equatable, Sendable {
     /// Only on the answer to a refresh: the tables this snapshot holds whole.
     var tables: [String]? = nil
     var patches: [PatchedRow]? = nil
+    /// Only on the pages of a full snapshot answered to a cursor below the horizon: the rows that did not change since
+    /// that cursor. Present, also when empty, on every such page.
+    var held: [HeldRows]? = nil
 }
 
 extension SyncResponse: Decodable {
+    private enum Packed: String, CodingKey { case packed }
+
     /// A revision 1 server leaves out what holds no news: `snapshot` when false, `rows` when empty, `next` when null.
+    /// Rows it sent as arrays under `packed` are read back into `rows`.
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         head = try container.decode(Int.self, forKey: .head)
         acked = try container.decodeIfPresent(Int.self, forKey: .acked) ?? 0
         rejected = try container.decodeIfPresent([RejectedWrite].self, forKey: .rejected) ?? []
         snapshot = try container.decodeIfPresent(Bool.self, forKey: .snapshot) ?? false
-        rows = try container.decodeIfPresent([PulledRow].self, forKey: .rows) ?? []
+        let packed = try decoder.container(keyedBy: Packed.self).decodeIfPresent([PackedRows].self, forKey: .packed) ?? []
+        rows = (try container.decodeIfPresent([PulledRow].self, forKey: .rows) ?? []) + packed.flatMap(\.pulled)
         next = try container.decodeIfPresent(After.self, forKey: .next)
         space = try container.decodeIfPresent(String.self, forKey: .space)
         tables = try container.decodeIfPresent([String].self, forKey: .tables)
         patches = try container.decodeIfPresent([PatchedRow].self, forKey: .patches)
+        held = try container.decodeIfPresent([HeldRows].self, forKey: .held)
     }
 }
 
