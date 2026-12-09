@@ -817,6 +817,39 @@ describe("protocol 2", () => {
       next: null,
     });
   });
+
+  test("a page ends once the values it holds pass pageChars, after a row or at the end of a table, and the pages hold every row once", () => {
+    const items = sqliteTable("items", {
+      id: text("id").primaryKey(),
+      name: text("name").notNull(),
+    });
+    const s = defineSchema({ tables: { notes, items } });
+    const writes = [
+      ...Array.from({ length: 40 }, (_, n) =>
+        put(n + 1, "notes", `n${String(n).padStart(2, "0")}`, { title: "x".repeat(400) }),
+      ),
+      put(41, "items", "i1", { name: "an item" }),
+    ];
+    const pagesOf = (options: SpaceOptions) => {
+      const { server } = setup(s, options);
+      server.sync({ protocol: 1, client: "w", cursor: 0, writes });
+      const pages: SyncResponse[] = [];
+      for (let after: SyncResponse["next"] | undefined; after !== null && pages.length < 10; after = pages.at(-1)!.next) {
+        pages.push(server.sync({ protocol: 2, client: "r", cursor: 0, writes: [], ...(after ? { after } : {}) }));
+      }
+      return pages;
+    };
+    const small = pagesOf({ pageChars: 1000 });
+    expect(small.map((page) => page.rows.length)).toEqual([16, 16, 8, 1]);
+    expect(small.map((page) => page.next)).toEqual([
+      { table: "notes", id: "n15" },
+      { table: "notes", id: "n31" },
+      { table: "notes", id: "n39" },
+      null,
+    ]);
+    expect(new Set(small.flatMap((page) => page.rows.map((r) => `${r.table}/${r.id}`))).size).toBe(41);
+    expect(pagesOf({}).map((page) => page.rows.length)).toEqual([41]);
+  });
 });
 
 /** Applies one response at a time, so a test can look between pages. */

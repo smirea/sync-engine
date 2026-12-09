@@ -13,7 +13,7 @@ export type WireValue = Value | Series;
 export const SERIES_MIN_CHARS = 256;
 /**
  * The most text one response or socket message is read for series. Reading costs the server about 3 ms of CPU a
- * megabyte, and a page of a snapshot is bounded in rows, not bytes, so past this the rest goes out as text.
+ * megabyte, and a delta is not bounded in bytes, so past this the rest goes out as text.
  */
 export const SERIES_BUDGET_CHARS = 8_000_000;
 /** Half the safe integer range, so the difference of two values is exact. */

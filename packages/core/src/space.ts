@@ -91,6 +91,11 @@ export type SpaceOptions<C = void> = {
   compactEvery?: number;
   /** Most rows in one protocol 2 snapshot page. Default 1000. */
   pageSize?: number;
+  /**
+   * The size of values, in characters, past which a protocol 2 snapshot page ends early. Default 4,000,000: a page of
+   * a thousand large rows would otherwise be one response of that many rows, held whole in the server's memory.
+   */
+  pageChars?: number;
   now?: () => number;
   /** Optional app-owned server tables, indexes, and versioned seeds run inside `migrate()`. */
   serverMigration?: ServerMigration;
@@ -224,6 +229,8 @@ const GREETED_SEQS = 128;
 
 /** How far `_meta.head` is set ahead of the head each time the head reaches it: one row written per this many seqs. */
 const HEAD_RESERVE = 64;
+/** The rows a snapshot page reads first. Each later read of the page asks for four times as many. */
+const FIRST_BATCH = 16;
 type Scope = { table: Table; only?: Values };
 /** A row of a snapshot page the reader already holds as it is. */
 type Held = { table: string; id: string; held: true };
@@ -276,6 +283,7 @@ export function createSpace<C = void>(
   const retention = options.retention ?? 90 * DAY;
   const compactEvery = options.compactEvery ?? DAY;
   const pageSize = options.pageSize ?? 1000;
+  const pageChars = options.pageChars ?? 4_000_000;
   const liveBytes = options.liveBytes ?? 131_072;
   const now = options.now ?? Date.now;
   const hooks = options.hooks ?? {};
@@ -497,6 +505,7 @@ export function createSpace<C = void>(
     since?: number,
   ): { rows: PulledRow[]; patches: PatchedRow[]; held: HeldRows[]; next: After | null } {
     const items: (PulledRow | PatchedRow | Held)[] = [];
+    let chars = 0;
     const split = (next: After | null) => {
       const held: HeldRows[] = [];
       for (const item of items) {
@@ -517,39 +526,53 @@ export function createSpace<C = void>(
       const { table, only } = scope[i]!;
       const names = only && table.columns.filter((c) => c.name !== "id" && c.name in only);
       if (names && !names.length) continue;
-      const where = [
-        ...(names ? [`(${names.map((c) => `${c.name} IS NOT ?`).join(" OR ")})`] : []),
-        ...(after && i === found ? ["id > ?"] : []),
-      ];
       const own = (name: string) => `${table.name}.${name}`;
-      // Each row with the seq of its last change, read by the key of both tables.
-      const sql =
-        since === undefined
-          ? `SELECT ${columnList(table)} FROM ${table.name}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`
-          : `SELECT ${table.columns.map((c) => own(c.name)).join(", ")}, _changes.seq AS changed_seq FROM ${table.name} LEFT JOIN _changes ON _changes."table" = ? AND _changes.id = ${own("id")}${after && i === found ? ` WHERE ${own("id")} > ?` : ""} ORDER BY ${own("id")} LIMIT ?`;
-      const params = [
-        ...(since === undefined ? [] : [table.name]),
-        ...(names?.map((c) => only![c.name]!) ?? []),
-        ...(after && i === found ? [after.id] : []),
-        limit === null ? -1 : limit + 1 - items.length,
-      ];
-      for (const row of driver.exec(sql, params)) {
-        // A row with no entry in `_changes` was put there by something other than a write, so it goes whole.
-        if (since !== undefined && row.changed_seq !== null && Number(row.changed_seq) <= since)
-          items.push({ table: table.name, id: String(row.id), held: true });
-        else if (!names) items.push(liveRow(table, row));
-        else if (!view || view.sees(table.name, wire(table, row))) {
-          items.push({
-            table: table.name,
-            id: String(row.id),
-            values: Object.fromEntries(names.map((c) => [c.name, row[c.name] as Value])),
-          });
+      // A page is read a batch at a time, small first, so one of large rows ends near `pageChars` without the
+      // rows past it having been read.
+      let from = after && i === found ? after.id : null;
+      for (let batch = FIRST_BATCH; ; batch = Math.min(batch * 4, pageSize + 1)) {
+        const where = [
+          ...(names ? [`(${names.map((c) => `${c.name} IS NOT ?`).join(" OR ")})`] : []),
+          ...(from !== null ? ["id > ?"] : []),
+        ];
+        // Each row with the seq of its last change, read by the key of both tables.
+        const sql =
+          since === undefined
+            ? `SELECT ${columnList(table)} FROM ${table.name}${where.length ? ` WHERE ${where.join(" AND ")}` : ""} ORDER BY id LIMIT ?`
+            : `SELECT ${table.columns.map((c) => own(c.name)).join(", ")}, _changes.seq AS changed_seq FROM ${table.name} LEFT JOIN _changes ON _changes."table" = ? AND _changes.id = ${own("id")}${from !== null ? ` WHERE ${own("id")} > ?` : ""} ORDER BY ${own("id")} LIMIT ?`;
+        const want = limit === null ? -1 : Math.min(batch, limit + 1 - items.length);
+        const read = driver.exec(sql, [
+          ...(since === undefined ? [] : [table.name]),
+          ...(names?.map((c) => only![c.name]!) ?? []),
+          ...(from !== null ? [from] : []),
+          want,
+        ]);
+        for (const row of read) {
+          // A row with no entry in `_changes` was put there by something other than a write, so it goes whole.
+          if (since !== undefined && row.changed_seq !== null && Number(row.changed_seq) <= since) {
+            items.push({ table: table.name, id: String(row.id), held: true });
+            continue;
+          }
+          if (!names) items.push(liveRow(table, row));
+          else if (!view || view.sees(table.name, wire(table, row))) {
+            items.push({
+              table: table.name,
+              id: String(row.id),
+              values: Object.fromEntries(names.map((c) => [c.name, row[c.name] as Value])),
+            });
+          }
+          for (const name in row) chars += typeof row[name] === "string" ? row[name].length : 8;
         }
-      }
-      if (limit !== null && items.length > limit) {
-        items.length = limit;
-        const last = items[limit - 1]!;
-        return split({ table: last.table, id: last.id });
+        if (limit === null) break;
+        if (items.length > limit) {
+          items.length = limit;
+          const last = items[limit - 1]!;
+          return split({ table: last.table, id: last.id });
+        }
+        if (read.length) from = String(read.at(-1)!.id);
+        const more = read.length === want || i < scope.length - 1;
+        if (chars >= pageChars && from !== null && more) return split({ table: table.name, id: from });
+        if (read.length < want) break;
       }
     }
     return split(null);
