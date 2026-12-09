@@ -3,7 +3,8 @@
  * written, index entries included, as the storage cursor counts them. Two real sync clients talk to the engine's
  * Durable Object under `wrangler dev`, whose meter is read before and after each operation:
  * `bun scripts/bench-rows.ts`. `scripts/bench-wire.ts` measures the same operations in bytes. With `--legacy` the
- * tables are the ones a database from before `WITHOUT ROWID` keeps, each with its key in an index of its own.
+ * object starts with the tables a database from before `WITHOUT ROWID` has, and the platform's own, which its first
+ * migrate rebuilds, so every operation should then cost what it costs on a fresh database.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

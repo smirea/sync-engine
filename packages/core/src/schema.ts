@@ -290,9 +290,10 @@ export function keyWithoutRowid(driver: SqlDriver, names: readonly string[]): st
     return shape !== undefined && Number(shape.wr) === 0;
   });
   if (!legacy.length) return [];
+  // Only tables whose own CREATE names a reference: the platform refuses a PRAGMA on its internal `_cf_` tables.
   const referenced = new Set(
     driver
-      .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%REFERENCES%'")
       .flatMap((table) => driver.exec(`PRAGMA foreign_key_list(${quoted(String(table.name))})`))
       .map((key) => String(key.table).toLowerCase()),
   );
