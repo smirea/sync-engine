@@ -65,6 +65,11 @@ export const SyncRequestSchema = z
 
 /** A push of this many bytes or more goes up gzipped: below it the gzip frame costs about what it saves. */
 export const GZIP_MIN_BYTES = 1024;
+/**
+ * On an answer that rejected writes, how many. A Worker in front of the object reads this instead of the body: reading
+ * the body there costs its CPU on every sync, and makes the runtime compress the object's Brotli again, worse.
+ */
+export const REJECTED_HEADER = "x-sync-rejected";
 /** The most a gzipped request may inflate to. A few bytes of gzip can hold gigabytes, and the server has 128 MB. */
 export const MAX_INFLATED_BYTES = 32 * 1024 * 1024;
 
@@ -187,6 +192,7 @@ export async function handleSync<C = void>(
   }
   return Response.json(
     typed.protocol === 2 && (typed.rev ?? 0) >= 1 ? terse(response, typed.space, typed.rev) : response,
+    response.rejected.length ? { headers: { [REJECTED_HEADER]: String(response.rejected.length) } } : undefined,
   );
 }
 

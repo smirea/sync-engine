@@ -182,7 +182,7 @@ Conflicts resolve as column-level last write to arrive. A delete beats a later p
 
 ## Response
 
-The body is JSON. A Cloudflare Durable Object answers a reader that accepts `br` with a Brotli body (`Content-Encoding: br`) when the answer is a kilobyte or more; HTTP clients decode it before the protocol sees it.
+The body is JSON. A Cloudflare Durable Object answers a reader that accepts `br` with a Brotli body (`Content-Encoding: br`) when the answer is a kilobyte or more; HTTP clients decode it before the protocol sees it. An answer whose `rejected` is not empty also carries its length in the `X-Sync-Rejected` header, so a Worker in front of the object can report rejected writes without reading every answer's body.
 
 ```json
 {

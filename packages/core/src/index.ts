@@ -38,6 +38,7 @@ export {
   LIVE_PROTOCOL,
   liveReader,
   MAX_INFLATED_BYTES,
+  REJECTED_HEADER,
   requestText,
   SyncRequestSchema,
   terse,

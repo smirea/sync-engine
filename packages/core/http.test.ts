@@ -10,6 +10,7 @@ import {
   seriesOf,
   gzipBody,
   handleSync,
+  REJECTED_HEADER,
   requestText,
   terse,
   withBearer,
@@ -48,6 +49,24 @@ describe("handleSync", () => {
       snapshot: true,
       rows: [{ table: "notes", id: "n1", deleted: 0, values: { id: "n1", n: 2 } }],
     });
+  });
+
+  test("an answer that rejected writes says how many in x-sync-rejected, and one that rejected none has no such header", async () => {
+    const push = (ids: string[]) =>
+      post(
+        JSON.stringify({
+          protocol: 2,
+          rev: 2,
+          client: "header",
+          cursor: space.head(),
+          space: space.space(),
+          writes: ids.map((id, at) => ({ seq: at + 1, table: "no_such_table", id, op: "put", values: { n: 1 } })),
+        }),
+      );
+    const refused = await push(["h1", "h2"]);
+    expect(refused.headers.get(REJECTED_HEADER)).toBe("2");
+    expect(((await refused.json()) as { rejected: unknown[] }).rejected).toHaveLength(2);
+    expect((await push([])).headers.get(REJECTED_HEADER)).toBeNull();
   });
 
   test("a revision 1 client is sent only what holds news, which reads back as the whole response", async () => {
