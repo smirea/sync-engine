@@ -707,10 +707,9 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       txDepth--;
       if (txDepth === 0) {
         if (state.tripped && !persistedTripped) {
-          if (exemptDepth === 0) {
-            persistStateBestEffort();
-            notifyTripOnce();
-          }
+          // Stored now even inside exempt work, whose later statements may fail to write anything.
+          persistStateBestEffort();
+          if (exemptDepth === 0) notifyTripOnce();
         } else if (!failed) {
           maybeCheckpoint();
         }
@@ -788,7 +787,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     },
     exempt(work) {
       assertAdmitted();
-      const wasTripped = state.tripped;
+      const trippedDay = state.tripped ? state.day : null;
       exemptDepth++;
       try {
         const result = work();
@@ -796,7 +795,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         return result;
       } finally {
         exemptDepth--;
-        if (exemptDepth === 0 && txDepth === 0 && state.tripped && !wasTripped) {
+        if (exemptDepth === 0 && txDepth === 0 && state.tripped && trippedDay !== state.day) {
           persistStateBestEffort();
           notifyTripOnce();
         }

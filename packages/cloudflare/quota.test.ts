@@ -407,6 +407,31 @@ describe("meteredStorage and quota breaker", () => {
     expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
   });
 
+  test("a trip inside exempt work is stored when its transaction commits, before later work that fails", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    sqlite.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID");
+    const { storage, quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "stored-trip-test",
+      limits: { rowsWritten: 5 },
+      now: () => Date.UTC(2026, 11, 9, 15, 0, 0),
+    });
+    expect(() =>
+      quota.exempt(() => {
+        storage.transactionSync(() => {
+          for (let i = 0; i < 10; i++) storage.sql.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
+        });
+        // From here the platform refuses every write, as Cloudflare does once the account's day is spent.
+        sqlite.exec(
+          "CREATE TRIGGER refuse BEFORE INSERT ON _meta BEGIN SELECT RAISE(ABORT, 'Exceeded allowed rows written'); END",
+        );
+        throw new Error("Exceeded allowed rows written");
+      }),
+    ).toThrow(/rows written/);
+    const stored = sqlite.query("SELECT value FROM _meta WHERE key = 'quota'").get() as { value: string };
+    expect(JSON.parse(stored.value)).toMatchObject({ tripped: true, trippedDimension: "rows_written" });
+  });
+
   test("exempt work does not start while the breaker is already tripped", () => {
     const sqlite = new Database(":memory:");
     sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
