@@ -96,8 +96,8 @@ export type QuotaController = {
   reset(): QuotaSnapshot;
   /**
    * Runs synchronous work, such as a migration, that the breaker does not stop partway. A migration stopped partway
-   * rolls back and runs again on the next wake, writing its rows each day without ever finishing. Its rows count, and
-   * a limit they cross trips the breaker once the work is done.
+   * rolls back and runs again on the next wake, writing its rows each day without ever finishing. It starts only where
+   * other work would be admitted; its rows count, and a limit they cross trips the breaker once the work is done.
    */
   exempt<T>(work: () => T): T;
 };
@@ -546,7 +546,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       }
     }
     if (state.tripped) {
-      if (txDepth === 0) {
+      if (txDepth === 0 && exemptDepth === 0) {
         persistStateBestEffort();
         notifyTripOnce();
       }
@@ -707,8 +707,10 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       txDepth--;
       if (txDepth === 0) {
         if (state.tripped && !persistedTripped) {
-          persistStateBestEffort();
-          notifyTripOnce();
+          if (exemptDepth === 0) {
+            persistStateBestEffort();
+            notifyTripOnce();
+          }
         } else if (!failed) {
           maybeCheckpoint();
         }
@@ -785,7 +787,8 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       if (txDepth === 0) persistStateBestEffort();
     },
     exempt(work) {
-      ensureLoaded();
+      assertAdmitted();
+      const wasTripped = state.tripped;
       exemptDepth++;
       try {
         const result = work();
@@ -793,7 +796,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         return result;
       } finally {
         exemptDepth--;
-        if (exemptDepth === 0 && txDepth === 0 && state.tripped) {
+        if (exemptDepth === 0 && txDepth === 0 && state.tripped && !wasTripped) {
           persistStateBestEffort();
           notifyTripOnce();
         }

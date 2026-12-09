@@ -1108,10 +1108,10 @@ export function createSpace<C = void>(
         if (!isMissingMetaTableError(error)) throw error;
       }
       if (current === fingerprint) return;
+      keyWithoutRowid(driver, [...schema.tables.map((table) => table.name), "_changes", "_clients", "_meta"]);
       withTx(() => {
         migrate(driver, schema, "server");
         migrateServerEngine(driver, now());
-        keyWithoutRowid(driver, [...schema.tables.map((table) => table.name), "_changes", "_clients", "_meta"]);
         driver.exec(
           "INSERT OR IGNORE INTO _meta (key, value) VALUES ('head', 0), ('horizon', 0), ('compacted_at', 0), ('compacted_to', 0), ('lean_from', 0)",
         );

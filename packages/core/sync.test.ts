@@ -2444,7 +2444,7 @@ describe("space hooks", () => {
       driver.exec("PRAGMA foreign_keys = ON");
       driver.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, author TEXT)");
       driver.exec(
-        "CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE)",
+        "CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL REFERENCES Notes(id) ON DELETE CASCADE)",
       );
       driver.exec("INSERT INTO notes (id, owner, title) VALUES ('n1', 'ann', 'one')");
       driver.exec("INSERT INTO grants (id, reader, note) VALUES ('g1', 'bo', 'n1')");
@@ -2454,6 +2454,32 @@ describe("space hooks", () => {
       expect(["notes", "grants"].map((name) => driver.exec(`PRAGMA table_list(${name})`)[0]!.wr)).toEqual([0, 1]);
       expect(driver.exec("SELECT id, note FROM grants")).toEqual([{ id: "g1", note: "n1" }]);
       expect(() => driver.exec("INSERT INTO grants (id, reader, note) VALUES ('g2', 'bo', 'nope')")).toThrow(/FOREIGN KEY/);
+    });
+
+    test("a rebuild stopped partway keeps the tables it finished, and the next migrate rebuilds the rest", () => {
+      const sqlite = bunSqlite(":memory:");
+      sqlite.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, author TEXT)");
+      sqlite.exec('CREATE TABLE _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))');
+      sqlite.exec("INSERT INTO notes (id, owner, title) VALUES ('n1', 'ann', 'one')");
+      sqlite.exec("INSERT INTO _changes (\"table\", id, seq) VALUES ('notes', 'n1', 1)");
+      let limited = true;
+      const driver: SqlDriver = {
+        exec(sql, params) {
+          if (limited && sql.startsWith('INSERT INTO "_rebuild__changes"')) throw new Error("Exceeded allowed rows written");
+          return sqlite.exec(sql, params);
+        },
+        transaction: (fn) => sqlite.transaction(fn),
+      };
+      const space = createSpace(driver, schema);
+      const shapes = () => ["notes", "_changes"].map((name) => sqlite.exec(`PRAGMA table_list(${name})`)[0]!.wr);
+
+      expect(() => space.migrate()).toThrow(/rows written/);
+      expect(shapes()).toEqual([1, 0]);
+
+      limited = false;
+      space.migrate();
+      expect(shapes()).toEqual([1, 1]);
+      expect(sqlite.exec('SELECT "table", id, seq FROM _changes')).toEqual([{ table: "notes", id: "n1", seq: 1 }]);
     });
   });
 });

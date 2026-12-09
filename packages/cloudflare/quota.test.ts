@@ -407,6 +407,25 @@ describe("meteredStorage and quota breaker", () => {
     expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
   });
 
+  test("exempt work does not start while the breaker is already tripped", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    const { storage, quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "tripped-test",
+      now: () => Date.UTC(2026, 11, 9, 15, 0, 0),
+    });
+    quota.tripLocally("rows_written", 20_000, 20_000);
+    let ran = false;
+    expect(() =>
+      quota.exempt(() => {
+        ran = true;
+        storage.sql.exec("INSERT INTO items (id) VALUES ('x')");
+      }),
+    ).toThrow(QuotaExceededError);
+    expect(ran).toBe(false);
+    expect(sqlite.query("SELECT count(*) AS n FROM items").get()).toEqual({ n: 0 });
+  });
+
   test("a tripped gate lets one probe through per interval and reopens when the object answers untripped", () => {
     const clock = { now: Date.UTC(2026, 11, 6, 15, 0, 0) };
     const gate = createQuotaGate({ project: "probe-test", now: () => clock.now, probeMs: 60_000 });

@@ -281,7 +281,8 @@ const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
  * is later written costs one row instead of two, and answers the ones it rebuilt. The table is made again from its own
  * stored `CREATE`, so its columns, defaults and constraints stay, then its rows and indexes; readers see nothing
  * change. A table another table's foreign key names stays as it is: dropping it would delete its rows first, and that
- * cascades. The copy writes each row and index entry once more, so it runs from a migration.
+ * cascades. The copy writes each row and index entry once more, so it runs from a migration. Each table is its own
+ * transaction, so a platform limit hit partway keeps the tables already rebuilt and the next run does the rest.
  */
 export function keyWithoutRowid(driver: SqlDriver, names: readonly string[]): string[] {
   const legacy = names.filter((name) => {
@@ -293,24 +294,26 @@ export function keyWithoutRowid(driver: SqlDriver, names: readonly string[]): st
     driver
       .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
       .flatMap((table) => driver.exec(`PRAGMA foreign_key_list(${quoted(String(table.name))})`))
-      .map((key) => String(key.table)),
+      .map((key) => String(key.table).toLowerCase()),
   );
-  const rebuilt = legacy.filter((name) => !referenced.has(name));
-  for (const name of rebuilt) {
-    const [created] = driver.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [name]);
-    const sql = String(created!.sql);
-    const body = sql.slice(sql.indexOf("(")).trimEnd();
-    const attached = driver
-      .exec("SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL", [
-        name,
-      ])
-      .map((row) => String(row.sql));
-    const next = quoted(`_rebuild_${name}`);
-    driver.exec(`CREATE TABLE ${next} ${body}${body.endsWith(")") ? "" : ","}${KEYED}`);
-    driver.exec(`INSERT INTO ${next} SELECT * FROM ${quoted(name)}`);
-    driver.exec(`DROP TABLE ${quoted(name)}`);
-    driver.exec(`ALTER TABLE ${next} RENAME TO ${quoted(name)}`);
-    for (const statement of attached) driver.exec(statement);
-  }
+  const rebuilt = legacy.filter((name) => !referenced.has(name.toLowerCase()));
+  for (const name of rebuilt) driver.transaction(() => rebuild(driver, name));
   return rebuilt;
+}
+
+function rebuild(driver: SqlDriver, name: string) {
+  const [created] = driver.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [name]);
+  const sql = String(created!.sql);
+  const body = sql.slice(sql.indexOf("(")).trimEnd();
+  const attached = driver
+    .exec("SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL", [
+      name,
+    ])
+    .map((row) => String(row.sql));
+  const next = quoted(`_rebuild_${name}`);
+  driver.exec(`CREATE TABLE ${next} ${body}${body.endsWith(")") ? "" : ","}${KEYED}`);
+  driver.exec(`INSERT INTO ${next} SELECT * FROM ${quoted(name)}`);
+  driver.exec(`DROP TABLE ${quoted(name)}`);
+  driver.exec(`ALTER TABLE ${next} RENAME TO ${quoted(name)}`);
+  for (const statement of attached) driver.exec(statement);
 }
