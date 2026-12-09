@@ -1,3 +1,4 @@
+export { BROTLI_BEST_BYTES, BROTLI_MIN_BYTES, compressed } from "./compress.ts";
 export { durableDriver, type DurableStorage } from "./driver.ts";
 export { SpaceObject, type SpaceObjectOptions } from "./object.ts";
 export {

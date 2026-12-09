@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { brotliDecompressSync } from "node:zlib";
 import { bunSqlite } from "../../bun-sqlite/src/index.ts";
 import { createSyncClient } from "../../client/src/index.ts";
 import { schema } from "./schema.ts";
@@ -78,6 +79,34 @@ try {
   console.log("b took the row from its live socket, with no request of its own");
   console.log("a rows:", JSON.stringify(a.rows()));
   console.log("b rows:", JSON.stringify(b.rows()));
+
+  for (let n = 0; n < 300; n++)
+    a.db.exec("INSERT INTO todos (id, title) VALUES (?, ?)", [`bulk-${n}`, `todo number ${n} of the bulk`]);
+  await a.client.sync();
+  const firstSync = (encoding: string) =>
+    fetch(`http://${server}/sync`, {
+      method: "POST",
+      headers: { authorization: "Bearer dev", "content-type": "application/json", "accept-encoding": encoding },
+      body: JSON.stringify({ protocol: 2, rev: 2, client: crypto.randomUUID(), cursor: 0, writes: [] }),
+      decompress: false,
+    } as RequestInit);
+  // Asked for alone: `wrangler dev` answers a reader that names gzip first with gzip, which the edge does not.
+  const brotli = await firstSync("br");
+  const packed = Buffer.from(await brotli.arrayBuffer());
+  assert(
+    brotli.headers.get("content-encoding") === "br",
+    `a first sync to a br reader came as ${brotli.headers.get("content-encoding")}`,
+  );
+  const whole = brotliDecompressSync(packed);
+  const held = (JSON.parse(whole.toString()) as { packed: { cols: unknown[][] }[] }).packed[0]!.cols[0]!.length;
+  assert(held === 301, `the br answer holds ${held} rows`);
+  const plain = await firstSync("identity");
+  assert(plain.headers.get("content-encoding") === null, "a reader that did not name br got an encoded answer");
+  assert((await plain.arrayBuffer()).byteLength === whole.length, "the plain answer is not the br answer's bytes");
+  console.log(`first sync of 301 rows: ${whole.length} bytes, ${packed.length} as br from the object`);
+  const c = peer();
+  await c.client.sync();
+  assert(c.rows().length === 301, `a new client holds ${c.rows().length} rows after its first sync`);
   b.client.stop();
   await stop();
   process.exit(0);

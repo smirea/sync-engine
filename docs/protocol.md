@@ -182,6 +182,8 @@ Conflicts resolve as column-level last write to arrive. A delete beats a later p
 
 ## Response
 
+The body is JSON. A Cloudflare Durable Object answers a reader that accepts `br` with a Brotli body (`Content-Encoding: br`) when the answer is a kilobyte or more; HTTP clients decode it before the protocol sees it.
+
 ```json
 {
   "head": 57,

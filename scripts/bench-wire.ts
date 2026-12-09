@@ -12,6 +12,7 @@ import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { Database } from "bun:sqlite";
 import { bunSqlite } from "../packages/bun-sqlite/src/index.ts";
 import { createSyncClient, type SyncClient } from "../packages/client/src/index.ts";
+import { compressed } from "../packages/cloudflare/src/compress.ts";
 import {
   createSpace,
   defineSchema,
@@ -113,6 +114,7 @@ type Counters = {
   requestSent: number;
   responseBytes: number;
   responseGzip: number;
+  responseBrotli: number;
   socketMessages: number;
   socketBytes: number;
   socketDeflated: number;
@@ -126,6 +128,7 @@ const zero = (): Counters => ({
   requestSent: 0,
   responseBytes: 0,
   responseGzip: 0,
+  responseBrotli: 0,
   socketMessages: 0,
   socketBytes: 0,
   socketDeflated: 0,
@@ -198,6 +201,7 @@ space.migrate();
 StubSocket.hub = hub;
 StubSocket.greeting = (reader) => space.greet(reader);
 
+const BR_READER = new Request("http://bench/sync", { headers: { "accept-encoding": "br" } });
 const fetchStub = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const request = new Request(input, init);
   counters.requests++;
@@ -215,7 +219,12 @@ const fetchStub = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = await response.text();
   counters.responseBytes += bytes(body);
   // A body gzip would make longer goes out as it is.
-  counters.responseGzip += Math.min(bytes(body), Bun.gzipSync(body).length);
+  const gzipped = Math.min(bytes(body), Bun.gzipSync(body).length);
+  counters.responseGzip += gzipped;
+  // What the Durable Object sends a reader that accepts br; an answer it leaves alone is the edge's to compress.
+  const fromObject = await compressed(BR_READER, new Response(body));
+  counters.responseBrotli +=
+    fromObject.headers.get("content-encoding") === "br" ? (await fromObject.arrayBuffer()).byteLength : gzipped;
   return new Response(body, { status: response.status, headers: response.headers });
 }) as typeof fetch;
 
@@ -420,6 +429,7 @@ if (Bun.argv.includes("--json")) {
       "sent",
       "response",
       "gzipped",
+      "as br",
       "socket",
       "deflated",
       "sql",
@@ -437,6 +447,7 @@ if (Bun.argv.includes("--json")) {
         kb(cost.requestSent),
         kb(cost.responseBytes),
         kb(cost.responseGzip),
+        kb(cost.responseBrotli),
         `${cost.socketMessages} msg ${kb(cost.socketBytes)}`,
         kb(cost.socketDeflated),
         cost.statements,

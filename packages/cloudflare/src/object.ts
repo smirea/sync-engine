@@ -13,6 +13,7 @@ import {
   type SpaceOptions,
   type SqlDriver,
 } from "../../core/src/index.ts";
+import { compressed } from "./compress.ts";
 import { durableDriver, type DurableStorage } from "./driver.ts";
 import {
   meteredStorage,
@@ -92,7 +93,7 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
       this.quota?.assertAdmitted();
       this.ensureMigrated();
       if (request.method === "POST" && pathname === "/sync") {
-        return await syncOverHttp(this.space, request);
+        return await compressed(request, await syncOverHttp(this.space, request));
       }
       if (request.method === "GET" && pathname === "/live") {
         if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {

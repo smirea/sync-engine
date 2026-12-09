@@ -3,6 +3,8 @@
   "name": "sync-engine-example",
   "main": "worker.ts",
   "compatibility_date": "2026-10-01",
+  // `sync-engine/cloudflare` compresses sync answers with `node:zlib`.
+  "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [{ "name": "SPACE", "class_name": "Space" }],
   },
