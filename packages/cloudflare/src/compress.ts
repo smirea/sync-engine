@@ -37,5 +37,6 @@ export async function compressed(request: Request, response: Response): Promise<
   });
   headers.set("content-encoding", "br");
   // Without `encodeBody: "manual"` the runtime would compress the compressed bytes again.
-  return new Response(packed, { status: 200, headers, encodeBody: "manual" } as ResponseInit);
+  // Copied out of the Buffer: a DOM `Response` takes bytes over an `ArrayBuffer`, which a pooled Buffer is not.
+  return new Response(new Uint8Array(packed), { status: 200, headers, encodeBody: "manual" } as ResponseInit);
 }
