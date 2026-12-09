@@ -94,6 +94,12 @@ export type QuotaController = {
    * transaction.
    */
   reset(): QuotaSnapshot;
+  /**
+   * Runs synchronous work, such as a migration, that the breaker does not stop partway. A migration stopped partway
+   * rolls back and runs again on the next wake, writing its rows each day without ever finishing. Its rows count, and
+   * a limit they cross trips the breaker once the work is done.
+   */
+  exempt<T>(work: () => T): T;
 };
 
 export type QuotaGate = {
@@ -515,7 +521,8 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     });
   }
 
-  const exempt = () => config.isExempt?.() === true;
+  let exemptDepth = 0;
+  const exempt = () => exemptDepth > 0 || config.isExempt?.() === true;
 
   function assertAdmitted() {
     ensureLoaded();
@@ -776,6 +783,21 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     flush() {
       ensureLoaded();
       if (txDepth === 0) persistStateBestEffort();
+    },
+    exempt(work) {
+      ensureLoaded();
+      exemptDepth++;
+      try {
+        const result = work();
+        if (result instanceof Promise) throw new Error("quota.exempt() runs synchronous work only");
+        return result;
+      } finally {
+        exemptDepth--;
+        if (exemptDepth === 0 && txDepth === 0 && state.tripped) {
+          persistStateBestEffort();
+          notifyTripOnce();
+        }
+      }
     },
     reset() {
       // A rollback would undo the persisted reset while memory kept it, and the trip would return after eviction.

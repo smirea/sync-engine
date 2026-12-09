@@ -2398,5 +2398,62 @@ describe("space hooks", () => {
       // Expired tombstone n1 (deleted_at 1000 < 5000 - 1000) compacts and advances horizon to 3.
       expect(space.compact()).toBe(3);
     });
+
+    test("a server table created with a rowid is rebuilt keyed without one on the next migrate, and every row, index, seq and cursor is kept", () => {
+      const driver = bunSqlite(":memory:");
+      driver.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL DEFAULT 'untitled', author TEXT)");
+      driver.exec("CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL)");
+      driver.exec("ALTER TABLE notes ADD COLUMN retired TEXT");
+      driver.exec("CREATE INDEX notes_owner ON notes (owner, title) WHERE owner IS NOT NULL");
+      driver.exec('CREATE TABLE _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, deleted_at INTEGER, PRIMARY KEY ("table", id))');
+      driver.exec("CREATE INDEX _changes_seq ON _changes (seq)");
+      driver.exec("CREATE TABLE _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)");
+      driver.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value)");
+      driver.exec("INSERT INTO _meta (key, value) VALUES ('space', 'kept'), ('head', 0), ('horizon', 0), ('compacted_at', 0), ('compacted_to', 0), ('lean_from', 0)");
+      driver.exec("INSERT INTO _clients (client, seq) VALUES ('dev-1', 2)");
+      driver.exec("INSERT INTO notes (id, owner, title, retired) VALUES ('n2', 'ann', 'two', 'x'), ('n3', 'ann', 'three', NULL)");
+      driver.exec(
+        'INSERT INTO _changes ("table", id, seq, deleted, deleted_at) VALUES (\'notes\', \'n1\', 3, 1, 1000), (\'notes\', \'n2\', 4, 0, NULL), (\'notes\', \'n3\', 5, 0, NULL)',
+      );
+      const tables = ["notes", "grants", "_changes", "_clients", "_meta"];
+      const contents = () =>
+        tables.map((name) => driver.exec(`SELECT * FROM ${name} ORDER BY 1, 2`).filter((row) => row.key !== "server_schema"));
+      const before = contents();
+
+      const space = createSpace(driver, schema);
+      space.migrate();
+
+      expect(tables.map((name) => driver.exec(`PRAGMA table_list(${name})`)[0]!.wr)).toEqual([1, 1, 1, 1, 1]);
+      expect(contents()).toEqual(before);
+      expect(driver.exec("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")).toEqual([
+        { name: "_changes_deleted_at" },
+        { name: "_changes_seq" },
+        { name: "notes_owner" },
+      ]);
+      expect(driver.exec("INSERT INTO notes (id, owner) VALUES ('n4', 'bo') RETURNING title")).toEqual([{ title: "untitled" }]);
+      driver.exec("DELETE FROM notes WHERE id = 'n4'");
+      expect(space.space()).toBe("kept");
+      const delta = space.sync({ protocol: 2, client: "dev-1", cursor: 4, space: "kept", writes: [] }, undefined);
+      expect(delta.snapshot).toBe(false);
+      expect(delta.acked).toBe(2);
+      expect(delta.rows.map((row) => row.id)).toEqual(["n3"]);
+    });
+
+    test("a table with a rowid that another table's foreign key names keeps it, so the rebuild cannot cascade a delete", () => {
+      const driver = bunSqlite(":memory:");
+      driver.exec("PRAGMA foreign_keys = ON");
+      driver.exec("CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, author TEXT)");
+      driver.exec(
+        "CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE)",
+      );
+      driver.exec("INSERT INTO notes (id, owner, title) VALUES ('n1', 'ann', 'one')");
+      driver.exec("INSERT INTO grants (id, reader, note) VALUES ('g1', 'bo', 'n1')");
+
+      createSpace(driver, schema).migrate();
+
+      expect(["notes", "grants"].map((name) => driver.exec(`PRAGMA table_list(${name})`)[0]!.wr)).toEqual([0, 1]);
+      expect(driver.exec("SELECT id, note FROM grants")).toEqual([{ id: "g1", note: "n1" }]);
+      expect(() => driver.exec("INSERT INTO grants (id, reader, note) VALUES ('g2', 'bo', 'nope')")).toThrow(/FOREIGN KEY/);
+    });
   });
 });

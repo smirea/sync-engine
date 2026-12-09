@@ -65,8 +65,7 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
     });
     ctx.blockConcurrencyWhile(async () => {
       try {
-        this.space.migrate();
-        this.migrated = true;
+        this.migrate();
       } catch (error) {
         // Keep the DO constructible while tripped so /internal/quota-trip and 503 responses still answer cleanly.
         if (!isQuotaExceededError(error)) throw error;
@@ -76,8 +75,12 @@ export class SpaceObject<Env = unknown> extends DurableObject<Env> {
   }
 
   protected ensureMigrated(): void {
-    if (this.migrated) return;
-    this.space.migrate();
+    if (!this.migrated) this.migrate();
+  }
+
+  private migrate() {
+    if (this.quota) this.quota.exempt(() => this.space.migrate());
+    else this.space.migrate();
     this.migrated = true;
   }
 

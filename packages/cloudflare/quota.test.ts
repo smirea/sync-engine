@@ -386,6 +386,27 @@ describe("meteredStorage and quota breaker", () => {
     expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
   });
 
+  test("a migration that crosses the write limit finishes in one go, its rows count, and the breaker trips after it", () => {
+    const sqlite = new Database(":memory:");
+    sqlite.exec("CREATE TABLE items (id TEXT PRIMARY KEY)");
+    for (let i = 0; i < 40; i++) sqlite.exec(`INSERT INTO items (id) VALUES ('i${i}')`);
+    const items = sqliteTable("items", { id: text("id").primaryKey() });
+    const { storage, quota } = meteredStorage(fakeDurableStorage(sqlite), {
+      project: "migration-test",
+      limits: { rowsWritten: 20 },
+      now: () => Date.UTC(2026, 11, 9, 15, 0, 0),
+    });
+    const space = createSpace(durableDriver(storage), defineSchema({ tables: { items } }));
+
+    quota.exempt(() => space.migrate());
+
+    expect(sqlite.query("PRAGMA table_list(items)").get()).toMatchObject({ wr: 1 });
+    expect(sqlite.query("SELECT count(*) AS n FROM items").get()).toEqual({ n: 40 });
+    expect(quota.snapshot()).toMatchObject({ tripped: true, trippedDimension: "rows_written" });
+    expect(quota.snapshot().rowsWritten).toBeGreaterThan(40);
+    expect(() => quota.assertAdmitted()).toThrow(QuotaExceededError);
+  });
+
   test("a tripped gate lets one probe through per interval and reopens when the object answers untripped", () => {
     const clock = { now: Date.UTC(2026, 11, 6, 15, 0, 0) };
     const gate = createQuotaGate({ project: "probe-test", now: () => clock.now, probeMs: 60_000 });

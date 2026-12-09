@@ -135,7 +135,7 @@ const createTable = (table: Table, suffix = "") =>
 /**
  * A server bills each row a statement writes, and an index entry is one: a rowid table keyed by text stores every
  * row once in the table and once in the index of its key, so an insert costs two. `WITHOUT ROWID` keeps the row in
- * the key's own tree, for one. Tables a database already has stay as they were created.
+ * the key's own tree, for one. A table a database already has is rebuilt into this shape once (`keyWithoutRowid`).
  */
 const KEYED = " WITHOUT ROWID";
 
@@ -152,7 +152,7 @@ const CHANGES_DELETED_AT_INDEX =
 const SERVER_DDL = [...SERVER_BASE_DDL, CHANGES_DELETED_AT_INDEX];
 
 /** Bump whenever server-side engine DDL or data migrations change. */
-export const ENGINE_SERVER_MIGRATION_REV = "4";
+export const ENGINE_SERVER_MIGRATION_REV = "5";
 
 export function serverSchemaFingerprint(schema: Schema, descriptor?: string): string {
   const canonical = {
@@ -272,4 +272,45 @@ export function migrateServerEngine(driver: SqlDriver, now: number): void {
   }
   driver.exec(CHANGES_DELETED_AT_INDEX);
   driver.exec("DROP TABLE IF EXISTS _log");
+}
+
+const quoted = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+/**
+ * Rebuilds each named server table created before tables were keyed `WITHOUT ROWID` into that shape, so each row it
+ * is later written costs one row instead of two, and answers the ones it rebuilt. The table is made again from its own
+ * stored `CREATE`, so its columns, defaults and constraints stay, then its rows and indexes; readers see nothing
+ * change. A table another table's foreign key names stays as it is: dropping it would delete its rows first, and that
+ * cascades. The copy writes each row and index entry once more, so it runs from a migration.
+ */
+export function keyWithoutRowid(driver: SqlDriver, names: readonly string[]): string[] {
+  const legacy = names.filter((name) => {
+    const [shape] = driver.exec(`PRAGMA table_list(${quoted(name)})`);
+    return shape !== undefined && Number(shape.wr) === 0;
+  });
+  if (!legacy.length) return [];
+  const referenced = new Set(
+    driver
+      .exec("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .flatMap((table) => driver.exec(`PRAGMA foreign_key_list(${quoted(String(table.name))})`))
+      .map((key) => String(key.table)),
+  );
+  const rebuilt = legacy.filter((name) => !referenced.has(name));
+  for (const name of rebuilt) {
+    const [created] = driver.exec("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [name]);
+    const sql = String(created!.sql);
+    const body = sql.slice(sql.indexOf("(")).trimEnd();
+    const attached = driver
+      .exec("SELECT sql FROM sqlite_master WHERE tbl_name = ? AND type IN ('index', 'trigger') AND sql IS NOT NULL", [
+        name,
+      ])
+      .map((row) => String(row.sql));
+    const next = quoted(`_rebuild_${name}`);
+    driver.exec(`CREATE TABLE ${next} ${body}${body.endsWith(")") ? "" : ","}${KEYED}`);
+    driver.exec(`INSERT INTO ${next} SELECT * FROM ${quoted(name)}`);
+    driver.exec(`DROP TABLE ${quoted(name)}`);
+    driver.exec(`ALTER TABLE ${next} RENAME TO ${quoted(name)}`);
+    for (const statement of attached) driver.exec(statement);
+  }
+  return rebuilt;
 }
