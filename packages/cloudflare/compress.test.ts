@@ -28,7 +28,9 @@ test("an answer of a kilobyte or more goes to a reader that named br as Brotli o
   }
 });
 
-test("a shorter answer, an answer that is not a 200, and a reader that did not name br get the answer as it was", async () => {
+test("a shorter answer, one that is not a 200 of JSON, and a reader that did not name br get the answer as it was", async () => {
+  const image = new Response("j".repeat(20_000), { headers: { "content-type": "image/jpeg" } });
+  expect(await compressed(reader("br"), image)).toBe(image);
   const short = await answer(BROTLI_MIN_BYTES - 1).text();
   expect(await sent(reader("br"), answer(BROTLI_MIN_BYTES - 1))).toEqual({ encoding: null, type: "application/json", bytes: Buffer.from(short) });
   const long = await answer(20_000).text();

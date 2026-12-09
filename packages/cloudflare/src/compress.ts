@@ -19,12 +19,13 @@ function acceptsBrotli(request: Request): boolean {
 }
 
 /**
- * A sync answer as Brotli for a reader that accepts it. The edge compresses a Worker's answer at a low level and
+ * A JSON answer as Brotli for a reader that accepts it. The edge compresses a Worker's answer at a low level and
  * passes one that is already compressed through as it is, so the CPU a Durable Object spends here is bytes off the
- * wire: a quarter of a megabyte answer.
+ * wire: a quarter of a megabyte answer. Anything but a 200 of JSON is returned untouched and unread, a stream included.
  */
 export async function compressed(request: Request, response: Response): Promise<Response> {
   if (response.status !== 200 || response.headers.has("content-encoding")) return response;
+  if (!/^application\/json\b/i.test(response.headers.get("content-type") ?? "")) return response;
   if (!acceptsBrotli(request)) return response;
   const body = new Uint8Array(await response.arrayBuffer());
   const headers = new Headers(response.headers);
