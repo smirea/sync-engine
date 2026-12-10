@@ -11,6 +11,7 @@ import {
 import { durableDriver, type DurableStorage } from "./src/driver.ts";
 import {
   createQuotaGate,
+  handleQuotaControl,
   meteredStorage,
   QUOTA_RESET_PATH,
   QUOTA_SIGNATURE_HEADER,
@@ -655,5 +656,100 @@ describe("meteredStorage and quota breaker", () => {
     cfBlocked = false;
     clock.now += 61_000;
     expect(quota.isTripped()).toBe(true);
+  });
+
+  test("handleQuotaControl rejects unauthorized trip, reset, and health requests without waking the object and updates the gate on success", async () => {
+    const clock = { now: Date.UTC(2026, 11, 10, 1, 0, 0) };
+    const gate = createQuotaGate({ project: "a-better-me", now: () => clock.now });
+    const neverForward = async () => {
+      throw new Error("object should not be woken");
+    };
+
+    expect(
+      await handleQuotaControl(new Request("https://app.test/api/sync", { method: "POST" }), {
+        secret: "secret-123",
+        forward: neverForward,
+        gate,
+        healthPath: "/internal/health",
+      }),
+    ).toBeNull();
+
+    for (const req of [
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, { method: "POST" }),
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer wrong" },
+      }),
+      new Request("https://app.test/internal/health", { method: "GET" }),
+    ]) {
+      const res = await handleQuotaControl(req, {
+        secret: "secret-123",
+        forward: neverForward,
+        gate,
+        healthPath: "/internal/health",
+      });
+      expect(res?.status).toBe(401);
+    }
+
+    const unconfigured = await handleQuotaControl(
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+      { secret: null, forward: neverForward, gate },
+    );
+    expect(unconfigured?.status).toBe(503);
+
+    const trip = await handleQuotaControl(
+      new Request(`https://app.test${QUOTA_TRIP_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+      {
+        secret: "secret-123",
+        forward: async () => Response.json({ ok: true }),
+        gate,
+        now: () => clock.now,
+      },
+    );
+    expect(trip?.status).toBe(200);
+    expect(gate.check(new Request("https://app.test/api/sync"))?.status).toBe(503);
+
+    const reset = await handleQuotaControl(
+      new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+        method: "POST",
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+      {
+        secret: "secret-123",
+        forward: async () => Response.json({ ok: true }),
+        gate,
+        now: () => clock.now,
+      },
+    );
+    expect(reset?.status).toBe(200);
+    expect(gate.check(new Request("https://app.test/api/sync"))).toBeNull();
+
+    const health = await handleQuotaControl(
+      new Request("https://app.test/internal/health", {
+        headers: { Authorization: "Bearer secret-123" },
+      }),
+      {
+        secret: "secret-123",
+        forward: async () => Response.json({ ok: true, tripped: false }),
+        gate,
+        healthPath: "/internal/health",
+      },
+    );
+    expect(health?.status).toBe(200);
+    expect(
+      await handleQuotaControl(
+        new Request(`https://app.test${QUOTA_RESET_PATH}`, {
+          method: "POST",
+          headers: { Authorization: "Bearer secret-123" },
+        }),
+        { secret: "secret-123", forward: neverForward, reset: false },
+      ),
+    ).toBeNull();
   });
 });

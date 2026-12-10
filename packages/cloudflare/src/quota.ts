@@ -294,6 +294,45 @@ export function authorizeQuotaControl(
   return null;
 }
 
+export type QuotaControlOptions = {
+  secret: string | null | undefined;
+  /** Forwards an already-authorized control request to the Durable Object. */
+  forward(request: Request): Promise<Response>;
+  gate?: QuotaGate;
+  /** Handle `POST /internal/quota-reset` with the same bearer secret. Default `true`. */
+  reset?: boolean;
+  /** Optional bearer-authenticated `GET` health route (for example `"/internal/health"`). */
+  healthPath?: string;
+  now?: () => number;
+};
+
+/**
+ * Handles internal quota control routes (`POST /internal/quota-trip`, `POST /internal/quota-reset`, and an optional
+ * `GET` health route) at the stateless Worker edge, authenticating the bearer secret before calling `forward` so
+ * unauthenticated probes never wake the Durable Object, and updating `gate` on success. Returns `null` for all other
+ * requests.
+ */
+export async function handleQuotaControl(
+  request: Request,
+  options: QuotaControlOptions,
+): Promise<Response | null> {
+  const { pathname } = new URL(request.url);
+  const isTrip = request.method === "POST" && pathname === QUOTA_TRIP_PATH;
+  const isReset =
+    options.reset !== false && request.method === "POST" && pathname === QUOTA_RESET_PATH;
+  const isHealth =
+    options.healthPath !== undefined && request.method === "GET" && pathname === options.healthPath;
+  if (!isTrip && !isReset && !isHealth) return null;
+  const denied = authorizeQuotaControl(request, options.secret);
+  if (denied) return denied;
+  const response = await options.forward(request);
+  if (response.ok && options.gate) {
+    if (isTrip) options.gate.trip(utcDay((options.now ?? Date.now)()));
+    else if (isReset) options.gate.clear();
+  }
+  return response;
+}
+
 /**
  * Wraps a Durable Object `DurableObjectStorage` so every SQL query — whether through `durableDriver` or Drizzle — is
  * metered against daily per-project read/write budgets, persists coarse checkpoints and tripped days to `_meta['quota']`
