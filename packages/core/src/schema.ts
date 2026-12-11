@@ -39,6 +39,7 @@ type Tables = Record<string, SQLiteTable>;
 type Validators<T extends Tables> = {
   [K in keyof T]?: { [C in keyof T[K]["_"]["columns"]]?: ZodType };
 };
+type Sources<T extends Tables> = { [K in keyof T]: keyof T[K]["_"]["columns"] & string };
 
 function plainDefault(where: string, raw: unknown, json: boolean): Value | undefined {
   if (raw === undefined) return undefined;
@@ -70,7 +71,11 @@ function toColumn(
   return out;
 }
 
-function toTable(table: SQLiteTable, validators: Record<string, ZodType | undefined>): Table {
+function toTable(
+  table: SQLiteTable,
+  validators: Record<string, ZodType | undefined>,
+  sourceKey: string | undefined,
+): Table {
   const name = getTableName(table);
   checkName(`table ${name}`, name);
   const entries = Object.entries(getTableColumns(table) as Record<string, DrizzleColumn>);
@@ -83,25 +88,44 @@ function toTable(table: SQLiteTable, validators: Record<string, ZodType | undefi
     throw new Error(`${name}: every synced table needs id TEXT PRIMARY KEY`);
   }
   const rest = entries.filter((entry) => entry !== id);
-  return {
+  const out: Table = {
     name,
     columns: [id, ...rest].map(([key, column]) => toColumn(name, key, column, validators[key])),
   };
+  if (sourceKey !== undefined) {
+    const column = rest.find(([key]) => key === sourceKey)?.[1];
+    if (!column) throw new Error(`${name}.${sourceKey}: sources names a column the table lacks`);
+    if (column.columnType !== "SQLiteText" || !column.notNull)
+      throw new Error(`${name}.${sourceKey}: a source column is TEXT NOT NULL`);
+    out.source = column.name;
+  }
+  return out;
 }
 
+/**
+ * `sources` names, for every table, the column that holds the server a row belongs to. With it, one client database
+ * syncs several servers: each row goes to and comes from the server its column names (`docs/protocol.md`, Sources).
+ */
 export function defineSchema<T extends Tables>({
   tables,
   values = {},
+  sources,
 }: {
   tables: T;
   values?: Validators<T>;
+  sources?: Sources<T>;
 }): Schema {
   for (const key of Object.keys(values)) {
     if (!(key in tables)) throw new Error(`values names table ${key}, which tables lacks`);
   }
-  const list = Object.entries(tables).map(([key, table]) =>
-    toTable(table, (values[key] ?? {}) as Record<string, ZodType | undefined>),
-  );
+  for (const key of Object.keys(sources ?? {})) {
+    if (!(key in tables)) throw new Error(`sources names table ${key}, which tables lacks`);
+  }
+  const list = Object.entries(tables).map(([key, table]) => {
+    const source = sources?.[key];
+    if (sources && source === undefined) throw new Error(`sources lacks table ${key}`);
+    return toTable(table, (values[key] ?? {}) as Record<string, ZodType | undefined>, source);
+  });
   const names = new Set<string>();
   for (const table of list) {
     if (names.has(table.name)) throw new Error(`table ${table.name} is defined twice`);
@@ -109,6 +133,7 @@ export function defineSchema<T extends Tables>({
   }
   return {
     tables: list,
+    sourced: sources !== undefined,
     ddl: {
       app: list.map((table) => createTable(table)),
       server: SERVER_DDL,
@@ -178,30 +203,53 @@ export function isMissingMetaTableError(error: unknown): boolean {
 }
 
 const CLIENT_DDL = [
-  'CREATE TABLE IF NOT EXISTS _outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, col TEXT)',
+  `CREATE TABLE IF NOT EXISTS _outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, col TEXT, source TEXT NOT NULL DEFAULT '')`,
   "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value)",
+];
+
+/**
+ * What a database made before sources lacks. `_seen` is the client's own table, so its statement is here and not in
+ * the schema's DDL (`SEEN_DDL` in `client.ts`).
+ */
+export const SOURCE_COLUMNS = [
+  { table: "_outbox", ddl: "ALTER TABLE _outbox ADD COLUMN source TEXT NOT NULL DEFAULT ''" },
+  { table: "_seen", ddl: "ALTER TABLE _seen ADD COLUMN source TEXT NOT NULL DEFAULT ''" },
 ];
 
 const NOT_APPLYING = "coalesce((SELECT value FROM _meta WHERE key = 'applying'), 0) = 0";
 
-function triggers({ name: t, columns }: Table): string[] {
-  const queue = (id: string, op: string, col: string) =>
-    `  BEGIN INSERT INTO _outbox ("table", id, op, col) VALUES ('${t}', ${id}, '${op}', ${col}); END`;
+/**
+ * A sourced table's triggers record the row's source with each change, so they carry another name than the
+ * unsourced ones, which they replace in a database that had those.
+ */
+function triggers({ name: t, columns, source }: Table): string[] {
+  const prefix = source ? "_os" : "_ob";
+  const queue = (row: "NEW" | "OLD", op: string, col: string) =>
+    source
+      ? `  BEGIN INSERT INTO _outbox ("table", id, op, col, source) VALUES ('${t}', ${row}.id, '${op}', ${col}, ${row}.${source}); END`
+      : `  BEGIN INSERT INTO _outbox ("table", id, op, col) VALUES ('${t}', ${row}.id, '${op}', ${col}); END`;
+  const updated = columns.filter((c) => c.name !== "id");
   return [
-    `CREATE TRIGGER IF NOT EXISTS _ob_i_${t} AFTER INSERT ON ${t}\n  WHEN ${NOT_APPLYING}\n${queue("NEW.id", "insert", "NULL")}`,
-    `CREATE TRIGGER IF NOT EXISTS _ob_d_${t} AFTER DELETE ON ${t}\n  WHEN ${NOT_APPLYING}\n${queue("OLD.id", "delete", "NULL")}`,
-    ...columns
-      .filter((c) => c.name !== "id")
-      .map(
-        ({ name: c }) =>
-          `CREATE TRIGGER IF NOT EXISTS _ob_u_${t}_${c} AFTER UPDATE OF ${c} ON ${t}\n  WHEN ${NOT_APPLYING} AND OLD.${c} IS NOT NEW.${c}\n${queue("NEW.id", "update", `'${c}'`)}`,
-      ),
+    ...(source
+      ? [
+          `DROP TRIGGER IF EXISTS _ob_i_${t}`,
+          `DROP TRIGGER IF EXISTS _ob_d_${t}`,
+          ...updated.map(({ name: c }) => `DROP TRIGGER IF EXISTS _ob_u_${t}_${c}`),
+        ]
+      : []),
+    `CREATE TRIGGER IF NOT EXISTS ${prefix}_i_${t} AFTER INSERT ON ${t}\n  WHEN ${NOT_APPLYING}\n${queue("NEW", "insert", "NULL")}`,
+    `CREATE TRIGGER IF NOT EXISTS ${prefix}_d_${t} AFTER DELETE ON ${t}\n  WHEN ${NOT_APPLYING}\n${queue("OLD", "delete", "NULL")}`,
+    ...updated.map(
+      ({ name: c }) =>
+        `CREATE TRIGGER IF NOT EXISTS ${prefix}_u_${t}_${c} AFTER UPDATE OF ${c} ON ${t}\n  WHEN ${NOT_APPLYING} AND OLD.${c} IS NOT NEW.${c}\n${queue("NEW", "update", `'${c}'`)}`,
+    ),
   ];
 }
 
 /**
  * The client DDL as the Swift generator ships it: every table's CREATE followed by one ADD COLUMN per column, which a
  * client without PRAGMA diffing runs and lets fail on the columns it already has, then the client tables and triggers.
+ * The outbox's `source` column goes the same way, after the statement that creates the outbox.
  */
 export const clientStatements = (schema: Schema): string[] => [
   ...schema.tables.flatMap((table) => [
@@ -210,7 +258,9 @@ export const clientStatements = (schema: Schema): string[] => [
       .filter((c) => c.name !== "id")
       .map((c) => `ALTER TABLE ${table.name} ADD COLUMN ${columnDdl(c)}`),
   ]),
-  ...schema.ddl.client,
+  ...CLIENT_DDL,
+  SOURCE_COLUMNS[0]!.ddl,
+  ...schema.ddl.client.slice(CLIENT_DDL.length),
 ];
 
 /** A table a migration created (`added` null) or gave columns, which every row it held now has at their default. */
@@ -243,9 +293,20 @@ export function migrate(driver: SqlDriver, schema: Schema, side: "server" | "cli
   if (side === "server") {
     for (const sql of SERVER_BASE_DDL) driver.exec(sql);
   } else {
+    // The outbox before its triggers, which name its `source` column.
+    for (const sql of CLIENT_DDL) driver.exec(sql);
+    addSourceColumn(driver, SOURCE_COLUMNS[0]!);
     for (const sql of schema.ddl.client) driver.exec(sql);
   }
   return grown;
+}
+
+export function addSourceColumn(
+  driver: SqlDriver,
+  { table, ddl }: (typeof SOURCE_COLUMNS)[number],
+) {
+  if (!driver.exec(`PRAGMA table_info(${table})`).some((row) => row.name === "source"))
+    driver.exec(ddl);
 }
 
 /**

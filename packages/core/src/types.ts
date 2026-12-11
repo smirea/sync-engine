@@ -105,8 +105,14 @@ export type Column = {
   json: boolean;
   validate?: ZodType;
 };
-export type Table = { name: string; columns: Column[] };
+/**
+ * `source` names the column that says which server a row belongs to, in a schema whose client syncs several servers
+ * into one database. Every table of such a schema has one.
+ */
+export type Table = { name: string; columns: Column[]; source?: string };
 export type Schema = {
   tables: Table[];
+  /** Whether rows are partitioned by a source column, so a client is one source's loop over its own rows. */
+  sourced: boolean;
   ddl: { app: string[]; server: string[]; client: string[] };
 };

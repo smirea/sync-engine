@@ -26,7 +26,16 @@ export {
   type SpaceOptions,
   type View,
 } from "./space.ts";
-export { createClient, type Applied, type Client, type SnapshotProgress } from "./client.ts";
+export {
+  CLIENT_REV,
+  createClient,
+  migrateClient,
+  persistedSources,
+  resetClient,
+  type Applied,
+  type Client,
+  type SnapshotProgress,
+} from "./client.ts";
 export {
   bearerToken,
   BodyTooLarge,
