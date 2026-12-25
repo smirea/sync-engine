@@ -219,28 +219,19 @@ async function queryDayUsage(
 type Breach = { dimension: BudgetDimension; observed: number; limit: number };
 
 function findBreaches(usage: DayUsage): Breach[] {
-  const breaches: Breach[] = [];
-  if (usage.rowsRead >= BUDGETS.rows_read) {
-    breaches.push({ dimension: "rows_read", observed: usage.rowsRead, limit: BUDGETS.rows_read });
-  }
-  if (usage.rowsWritten >= BUDGETS.rows_written) {
-    breaches.push({
-      dimension: "rows_written",
-      observed: usage.rowsWritten,
-      limit: BUDGETS.rows_written,
-    });
-  }
-  if (usage.requests >= BUDGETS.requests) {
-    breaches.push({ dimension: "requests", observed: usage.requests, limit: BUDGETS.requests });
-  }
-  if (usage.durationGbS >= BUDGETS.duration) {
-    breaches.push({
-      dimension: "duration",
-      observed: Number(usage.durationGbS.toFixed(2)),
-      limit: BUDGETS.duration,
-    });
-  }
-  return breaches;
+  const observed: Record<BudgetDimension, number> = {
+    rows_read: usage.rowsRead,
+    rows_written: usage.rowsWritten,
+    requests: usage.requests,
+    duration: usage.durationGbS,
+  };
+  return (Object.keys(BUDGETS) as BudgetDimension[])
+    .filter((dimension) => observed[dimension] >= BUDGETS[dimension])
+    .map((dimension) => ({
+      dimension,
+      observed: dimension === "duration" ? Number(observed[dimension].toFixed(2)) : observed[dimension],
+      limit: BUDGETS[dimension],
+    }));
 }
 
 async function postTrip(

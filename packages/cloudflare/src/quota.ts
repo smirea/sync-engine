@@ -531,8 +531,12 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
     else void deliver;
   }
 
-  function makeTrippedError(): QuotaExceededError {
-    const dimension = state.trippedDimension ?? "rows_read";
+  function makeQuotaError(
+    tripped: QuotaDimension | null,
+    retryAfterSeconds: number,
+    transient = false,
+  ): QuotaExceededError {
+    const dimension = tripped ?? "rows_read";
     const count = dimension === "rows_written" ? state.rowsWritten : state.rowsRead;
     const limit = dimension === "rows_written" ? rowsWrittenLimit : rowsReadLimit;
     return new QuotaExceededError({
@@ -541,23 +545,26 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       dimension,
       count,
       limit,
-      retryAfterSeconds: secondsUntilNextUtcMidnight(now()),
+      retryAfterSeconds,
+      transient,
     });
   }
 
+  function makeTrippedError(): QuotaExceededError {
+    return makeQuotaError(state.trippedDimension, secondsUntilNextUtcMidnight(now()));
+  }
+
   function makeCloudflareCooldownError(): QuotaExceededError {
-    const dimension = cfBlockedDimension ?? "rows_read";
-    const count = dimension === "rows_written" ? state.rowsWritten : state.rowsRead;
-    const limit = dimension === "rows_written" ? rowsWrittenLimit : rowsReadLimit;
-    return new QuotaExceededError({
-      project: config.project,
-      day: state.day,
-      dimension,
-      count,
-      limit,
-      retryAfterSeconds: Math.max(1, Math.ceil((cfBlockedUntil - now()) / 1000)),
-      transient: true,
-    });
+    const retryAfterSeconds = Math.max(1, Math.ceil((cfBlockedUntil - now()) / 1000));
+    return makeQuotaError(cfBlockedDimension, retryAfterSeconds, true);
+  }
+
+  // A Cloudflare quota error latches the cooldown and is thrown as one; anything else is rethrown.
+  function rethrowSqlError(error: unknown): never {
+    const cfDim = isCloudflareQuotaError(error);
+    if (!cfDim) throw error;
+    latchCloudflareQuota(cfDim);
+    throw makeCloudflareCooldownError();
   }
 
   let exemptDepth = 0;
@@ -616,12 +623,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       try {
         return fn();
       } catch (error) {
-        const cfDim = isCloudflareQuotaError(error);
-        if (cfDim) {
-          latchCloudflareQuota(cfDim);
-          throw makeCloudflareCooldownError();
-        }
-        throw error;
+        rethrowSqlError(error);
       } finally {
         if ((!state.tripped || exempt()) && !isCloudflareBlocked()) sample();
       }
@@ -686,28 +688,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         return runMetered(() => cursor.next());
       },
       [Symbol.iterator]() {
-        const inner = cursor[Symbol.iterator]();
-        return {
-          next() {
-            return runMetered(() => inner.next());
-          },
-          return(value?: unknown) {
-            return runMetered(() =>
-              inner.return
-                ? inner.return(value as never)
-                : { done: true as const, value: value as never },
-            );
-          },
-          throw(err?: unknown) {
-            return runMetered(() => {
-              if (inner.throw) return inner.throw(err);
-              throw err;
-            });
-          },
-          [Symbol.iterator]() {
-            return this;
-          },
-        };
+        return wrapRawIterator(cursor[Symbol.iterator]());
       },
     };
     return wrappedCursor as unknown as SqlStorageCursor<T>;
@@ -723,12 +704,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
         const cursor = rawSql.exec<T>(query, ...bindings);
         return wrapCursor(cursor);
       } catch (error) {
-        const cfDim = isCloudflareQuotaError(error);
-        if (cfDim) {
-          latchCloudflareQuota(cfDim);
-          throw makeCloudflareCooldownError();
-        }
-        throw error;
+        rethrowSqlError(error);
       }
     },
   };
@@ -857,12 +833,7 @@ export function meteredStorage<S extends Pick<DurableObjectStorage, "sql" | "tra
       try {
         writePersistedState(next);
       } catch (error) {
-        const cfDim = isCloudflareQuotaError(error);
-        if (cfDim) {
-          latchCloudflareQuota(cfDim);
-          throw makeCloudflareCooldownError();
-        }
-        throw error;
+        rethrowSqlError(error);
       }
       state = next;
       return quota.snapshot();

@@ -145,6 +145,24 @@ function fakeDurableStorage(sqlite: Database): DurableStorage {
   };
 }
 
+/** Storage whose queries fail with a Cloudflare quota error while `blocked` returns true. */
+function quotaBlockedStorage(base: DurableStorage, message: string, blocked: () => boolean): DurableObjectStorage {
+  return {
+    sql: {
+      get databaseSize() {
+        return base.sql.databaseSize;
+      },
+      exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
+        if (blocked()) throw new Error(message);
+        return base.sql.exec<T>(query, ...bindings);
+      },
+    },
+    transactionSync<T>(fn: () => T) {
+      return base.transactionSync(fn);
+    },
+  } as unknown as DurableObjectStorage;
+}
+
 const schema = defineSchema({
   tables: {
     notes: sqliteTable("notes", {
@@ -475,22 +493,7 @@ describe("meteredStorage and quota breaker", () => {
     let cfBlocked = true;
     const webhooks: string[] = [];
 
-    const flakeyStorage = {
-      sql: {
-        get databaseSize() {
-          return base.sql.databaseSize;
-        },
-        exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
-          if (cfBlocked) {
-            throw new Error("Exceeded allowed rows read in Durable Objects free tier.");
-          }
-          return base.sql.exec<T>(query, ...bindings);
-        },
-      },
-      transactionSync<T>(fn: () => T) {
-        return base.transactionSync(fn);
-      },
-    } as unknown as DurableObjectStorage;
+    const flakeyStorage = quotaBlockedStorage(base, "Exceeded allowed rows read in Durable Objects free tier.", () => cfBlocked);
 
     const { storage, quota } = meteredStorage(flakeyStorage, {
       project: "shopalotl",
@@ -617,20 +620,7 @@ describe("meteredStorage and quota breaker", () => {
 
     const base = fakeDurableStorage(sqlite);
     let cfBlocked = true;
-    const flakeyStorage = {
-      sql: {
-        get databaseSize() {
-          return base.sql.databaseSize;
-        },
-        exec<T extends Record<string, SqlStorageValue>>(query: string, ...bindings: unknown[]) {
-          if (cfBlocked) throw new Error("Exceeded allowed rows written in Durable Objects free tier.");
-          return base.sql.exec<T>(query, ...bindings);
-        },
-      },
-      transactionSync<T>(fn: () => T) {
-        return base.transactionSync(fn);
-      },
-    } as unknown as DurableObjectStorage;
+    const flakeyStorage = quotaBlockedStorage(base, "Exceeded allowed rows written in Durable Objects free tier.", () => cfBlocked);
 
     const { quota } = meteredStorage(flakeyStorage, {
       project: "a-better-me",
