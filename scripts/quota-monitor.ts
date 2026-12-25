@@ -11,6 +11,15 @@ type ProjectSpec = {
   repoDir: string;
   origin: string;
   healthPath?: string;
+  /** Its own `quota.limits`, when its Worker sets any: a trip sent at the defaults would close it early. */
+  budgets?: Partial<typeof BUDGETS>;
+};
+
+const BUDGETS = {
+  rows_read: 250_000,
+  rows_written: 20_000,
+  requests: 20_000,
+  duration: 2_500, // GB-s
 };
 
 const PROJECTS: readonly ProjectSpec[] = [
@@ -24,6 +33,7 @@ const PROJECTS: readonly ProjectSpec[] = [
     project: "a-better-me",
     repoDir: "/Users/stefan/code/a-better-me",
     origin: "https://a-better-me.stf.lol",
+    budgets: { rows_read: 2_500_000, rows_written: 200_000 },
   },
   {
     project: "velocipod",
@@ -36,13 +46,6 @@ const PROJECTS: readonly ProjectSpec[] = [
     origin: "https://shopalotl.stf.lol",
   },
 ];
-
-const BUDGETS = {
-  rows_read: 250_000,
-  rows_written: 20_000,
-  requests: 20_000,
-  duration: 2_500, // GB-s
-} as const;
 
 type BudgetDimension = keyof typeof BUDGETS;
 const ENFORCED_DIMENSIONS: readonly BudgetDimension[] = ["rows_read", "rows_written", "requests"];
@@ -218,7 +221,8 @@ async function queryDayUsage(
 
 type Breach = { dimension: BudgetDimension; observed: number; limit: number };
 
-function findBreaches(usage: DayUsage): Breach[] {
+function findBreaches(usage: DayUsage, own: ProjectSpec["budgets"] = {}): Breach[] {
+  const budgets = { ...BUDGETS, ...own };
   const observed: Record<BudgetDimension, number> = {
     rows_read: usage.rowsRead,
     rows_written: usage.rowsWritten,
@@ -226,11 +230,11 @@ function findBreaches(usage: DayUsage): Breach[] {
     duration: usage.durationGbS,
   };
   return (Object.keys(BUDGETS) as BudgetDimension[])
-    .filter((dimension) => observed[dimension] >= BUDGETS[dimension])
+    .filter((dimension) => observed[dimension] >= budgets[dimension])
     .map((dimension) => ({
       dimension,
       observed: dimension === "duration" ? Number(observed[dimension].toFixed(2)) : observed[dimension],
-      limit: BUDGETS[dimension],
+      limit: budgets[dimension],
     }));
 }
 
@@ -372,9 +376,9 @@ async function main() {
     const todayMetrics = todayUsage.get(spec.project) ?? emptyUsage();
     const yesterdayMetrics = yesterdayUsage.get(spec.project) ?? emptyUsage();
     const todayBreaches =
-      !opts.sinceDay || today >= opts.sinceDay ? findBreaches(todayMetrics) : [];
+      !opts.sinceDay || today >= opts.sinceDay ? findBreaches(todayMetrics, spec.budgets) : [];
     const yesterdayBreaches =
-      !opts.sinceDay || yesterday >= opts.sinceDay ? findBreaches(yesterdayMetrics) : [];
+      !opts.sinceDay || yesterday >= opts.sinceDay ? findBreaches(yesterdayMetrics, spec.budgets) : [];
 
     let health: HealthResult | undefined;
     if (spec.healthPath) {
