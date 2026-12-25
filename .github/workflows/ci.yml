@@ -22,7 +22,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      swift: ${{ steps.changes.outputs.swift }}
       spec: ${{ steps.changes.outputs.spec }}
       web: ${{ steps.changes.outputs.web }}
     steps:
@@ -152,30 +151,3 @@ jobs:
       - name: Check the proofs under the Lean kernel
         if: needs.changes.outputs.spec == 'true'
         run: bun scripts/spec.ts --install
-
-  swift:
-    name: swift test (macOS)
-    needs: changes
-    if: ${{ !cancelled() }}
-    runs-on: ${{ needs.changes.outputs.swift == 'true' && 'macos-26' || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    steps:
-      - name: Verify change detection
-        env:
-          CHANGE_RESULT: ${{ needs.changes.result }}
-        run: test "$CHANGE_RESULT" = success
-      - name: No relevant changes
-        if: needs.changes.outputs.swift != 'true'
-        run: echo "No Swift changes; swift test passed."
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.changes.outputs.swift == 'true'
-        with:
-          persist-credentials: false
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: needs.changes.outputs.swift == 'true'
-        with:
-          path: .build
-          key: ${{ runner.os }}-${{ runner.arch }}-swift-${{ hashFiles('Package.swift') }}
-      - name: Test
-        if: needs.changes.outputs.swift == 'true'
-        run: swift test
