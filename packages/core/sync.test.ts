@@ -33,6 +33,10 @@ const notesColumns = {
   tags: text("tags", { mode: "json" }).notNull().default([]),
 };
 const notes = sqliteTable("notes", notesColumns);
+const prioritizedNotes = sqliteTable("notes", {
+  ...notesColumns,
+  priority: integer("priority").notNull().default(0),
+});
 const schema = defineSchema({
   tables: { notes },
   values: { notes: { tags: z.array(z.string()) } },
@@ -258,14 +262,7 @@ describe("two clients and one space", () => {
     v1.a.sync();
     const v2 = defineSchema({
       tables: {
-        notes: sqliteTable("notes", {
-          id: text("id").primaryKey(),
-          title: text("title").notNull(),
-          body: text("body").notNull().default(""),
-          done: integer("done", { mode: "boolean" }).notNull().default(false),
-          tags: text("tags", { mode: "json" }).notNull().default([]),
-          priority: integer("priority").notNull().default(0),
-        }),
+        notes: prioritizedNotes,
       },
     });
     const server = createSpace(v1.serverDb, v2);
@@ -307,14 +304,7 @@ describe("two clients and one space", () => {
     });
     const v2 = defineSchema({
       tables: {
-        notes: sqliteTable("notes", {
-          id: text("id").primaryKey(),
-          title: text("title").notNull(),
-          body: text("body").notNull().default(""),
-          done: integer("done", { mode: "boolean" }).notNull().default(false),
-          tags: text("tags", { mode: "json" }).notNull().default([]),
-          priority: integer("priority").notNull().default(0),
-        }),
+        notes: prioritizedNotes,
         labels,
       },
     });
@@ -1998,8 +1988,6 @@ describe("space hooks", () => {
   });
 
   describe("tombstone compaction, unified migrations, and commit hooks", () => {
-    const DAY = 86_400_000;
-
     test("live-only edits older than retention keep horizon at 0 and deleted-then-recreated rows never expire", () => {
       const driver = bunSqlite(":memory:");
       const clock = { now: 100 };
@@ -2148,52 +2136,6 @@ describe("space hooks", () => {
       expect(
         space.sync({ protocol: 2, client: "c1", cursor: 3, writes: [] }, undefined).snapshot,
       ).toBe(false);
-    });
-
-    test("migrating a legacy database backfills tombstone deleted_at from _log and preserves space id", () => {
-      const driver = bunSqlite(":memory:");
-      driver.exec(
-        "CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL, author TEXT)",
-      );
-      driver.exec(
-        "CREATE TABLE grants (id TEXT PRIMARY KEY, reader TEXT NOT NULL, note TEXT NOT NULL)",
-      );
-      driver.exec(
-        'CREATE TABLE _changes ("table" TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY ("table", id))',
-      );
-      driver.exec("CREATE INDEX _changes_seq ON _changes (seq)");
-      driver.exec("CREATE TABLE _clients (client TEXT PRIMARY KEY, seq INTEGER NOT NULL)");
-      driver.exec(
-        'CREATE TABLE _log (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, client TEXT NOT NULL, "table" TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, "values" TEXT)',
-      );
-      driver.exec("CREATE TABLE _meta (key TEXT PRIMARY KEY, value)");
-      driver.exec(
-        "INSERT INTO _meta (key, value) VALUES ('head', 2), ('horizon', 0), ('compacted_at', 0), ('space', 'keep-space')",
-      );
-      driver.exec("INSERT INTO _clients (client, seq) VALUES ('c1', 9)");
-      driver.exec("INSERT INTO _changes (\"table\", id, seq, deleted) VALUES ('notes', 'gone', 1, 1)");
-      driver.exec(
-        "INSERT INTO _changes (\"table\", id, seq, deleted) VALUES ('notes', 'fallback', 2, 1)",
-      );
-      driver.exec(
-        "INSERT INTO _log (seq, at, client, \"table\", id, op, \"values\") VALUES (1, 1000, 'c1', 'notes', 'gone', 'delete', NULL)",
-      );
-
-      const clock = { now: 50_000 };
-      const space = createSpace(driver, schema, { now: () => clock.now, retention: 10 * DAY });
-      space.migrate();
-      expect(space.space()).toBe("keep-space");
-      expect(
-        driver.exec('SELECT id, deleted_at FROM _changes ORDER BY seq'),
-      ).toEqual([
-        { id: "gone", deleted_at: 1000 },
-        { id: "fallback", deleted_at: 50_000 },
-      ]);
-
-      // Advance past 'gone' retention (1000 + 10d) but before 'fallback' (50_000 + 10d).
-      clock.now = 1000 + 10 * DAY + 1;
-      expect(space.compact()).toBe(1);
-      expect(driver.exec('SELECT id FROM _changes')).toEqual([{ id: "fallback" }]);
     });
 
     test("serverMigration runs once per descriptor and re-runs when descriptor changes", () => {
@@ -2362,7 +2304,7 @@ describe("space hooks", () => {
       driver.exec("INSERT INTO _meta (key, value) VALUES ('space', 'legacy-space'), ('head', 5), ('horizon', 0)");
       driver.exec("INSERT INTO _clients (client, seq) VALUES ('dev-1', 2)");
       driver.exec("INSERT INTO notes (id, owner, title) VALUES ('n2', 'ann', 'live')");
-      driver.exec('INSERT INTO _changes ("table", id, seq, deleted) VALUES (\'notes\', \'n1\', 3, 1), (\'notes\', \'n2\', 5, 0)');
+      driver.exec('INSERT INTO _changes ("table", id, seq, deleted) VALUES (\'notes\', \'n1\', 3, 1), (\'notes\', \'fallback\', 4, 1), (\'notes\', \'n2\', 5, 0)');
       driver.exec(
         'INSERT INTO _log (seq, "table", id, op, client, at) VALUES (3, \'notes\', \'n1\', \'delete\', \'dev-1\', 1000), (5, \'notes\', \'n2\', \'put\', \'dev-1\', 2000)',
       );
@@ -2380,6 +2322,8 @@ describe("space hooks", () => {
         driver.exec('SELECT id, deleted, deleted_at FROM _changes ORDER BY seq'),
       ).toEqual([
         { id: "n1", deleted: 1, deleted_at: 1000 },
+        // A tombstone _log never recorded counts from the upgrade.
+        { id: "fallback", deleted: 1, deleted_at: 5000 },
         { id: "n2", deleted: 0, deleted_at: null },
       ]);
       // Replaying seq <= 2 from dev-1 is still deduplicated via _clients.
