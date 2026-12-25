@@ -110,6 +110,42 @@ function peer(fetch: typeof globalThis.fetch, extra: Partial<SyncClientOptions> 
   };
 }
 
+// A client on an existing database that can be quota paused, as each cold start of an app builds it.
+function quotaClient(db: SqlDriver, fetch: typeof globalThis.fetch, clock: { now: number }) {
+  const client = createSyncClient({
+    driver: db,
+    schema,
+    endpoint: "http://sync.test",
+    fetch,
+    WebSocket: sockets().Socket,
+    now: () => clock.now,
+    cooldownJitterMs: () => 0,
+  });
+  client.migrate();
+  cleanup.push(() => client.stop());
+  return client;
+}
+
+// One peer has written and synced a note, a second has synced it, started, and been greeted at the current head.
+async function greeted(extra: Partial<SyncClientOptions> = {}) {
+  const { fetch, live, space } = server();
+  let requests = 0;
+  const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    requests++;
+    return fetch(input, init);
+  }) as typeof globalThis.fetch;
+  const a = peer(fetch);
+  insert(a.db, "n1", "one");
+  await a.client.sync();
+  const socket = sockets();
+  const b = peer(counting, { WebSocket: socket.Socket, ...extra });
+  await b.client.sync();
+  b.client.start();
+  socket.created[0]!.open();
+  socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+  return { a, b, live, space, socket, requests: () => requests };
+}
+
 const settled = (client: SyncClient) =>
   new Promise<SyncStatus>((resolve) => {
     const off = client.onStatus((status) => {
@@ -462,22 +498,7 @@ describe("createSyncClient", () => {
       return okFetch(input, init);
     }) as typeof fetch;
 
-    const make = () => {
-      const c = createSyncClient({
-        driver: db,
-        schema,
-        endpoint: "http://sync.test",
-        fetch: controlled,
-        WebSocket: sockets().Socket,
-        now: () => clock.now,
-        cooldownJitterMs: () => 0,
-      });
-      c.migrate();
-      cleanup.push(() => c.stop());
-      return c;
-    };
-
-    const first = make();
+    const first = quotaClient(db, controlled, clock);
     insert(db, "n1", "keep me");
     await expect(first.sync()).rejects.toThrow(QuotaCooldownError);
     expect(requests).toBe(1);
@@ -490,7 +511,7 @@ describe("createSyncClient", () => {
     first.stop();
 
     // Cold restart on the same DB reads persisted not_before and still blocks.
-    const restarted = make();
+    const restarted = quotaClient(db, controlled, clock);
     expect(restarted.status().pausedUntil).toBe(clock.now + 120_000);
     await expect(restarted.sync()).rejects.toThrow(QuotaCooldownError);
     expect(requests).toBe(1);
@@ -527,22 +548,7 @@ describe("createSyncClient", () => {
             headers: { "Retry-After": "3600", "X-Quota-Tripped": "2026-12-06" },
           })
         : okFetch(input, init)) as typeof fetch;
-    const make = () => {
-      const c = createSyncClient({
-        driver: db,
-        schema,
-        endpoint: "http://sync.test",
-        fetch: controlled,
-        WebSocket: sockets().Socket,
-        now: () => clock.now,
-        cooldownJitterMs: () => 0,
-      });
-      c.migrate();
-      cleanup.push(() => c.stop());
-      return c;
-    };
-
-    const client = make();
+    const client = quotaClient(db, controlled, clock);
     insert(db, "n1", "keep me");
     await expect(client.sync()).rejects.toThrow(QuotaCooldownError);
     tripped = false;
@@ -551,7 +557,7 @@ describe("createSyncClient", () => {
     expect((await client.sync()).acked).toBe(1);
     client.stop();
 
-    expect(make().status().pausedUntil).toBeNull();
+    expect(quotaClient(db, controlled, clock).status().pausedUntil).toBeNull();
   });
 
   test("an ordinary 503 without Retry-After or X-Quota-Tripped does not enter persistent cooldown", async () => {
@@ -568,24 +574,8 @@ describe("createSyncClient", () => {
 
   test("an open socket never polls on a timer, pings at pingInterval, and drops when a ping goes unanswered", async () => {
     jest.useFakeTimers();
-    const { fetch, space } = server();
-    let requests = 0;
-    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests++;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const a = peer(fetch);
-    insert(a.db, "n1", "seed");
-    await a.client.sync();
-
-    const live = sockets();
-    const b = peer(counting, { WebSocket: live.Socket, maxBackoff: 100, pingInterval: 30_000 });
-    await b.client.sync();
-    expect(requests).toBe(1);
-
-    b.client.start();
-    live.created[0]!.open();
-    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    const { socket: live, requests } = await greeted({ maxBackoff: 100, pingInterval: 30_000 });
+    expect(requests()).toBe(1);
 
     // Advance one hour while answering every 30 s ping: zero HTTP polls and pings stay on pingInterval, not maxBackoff.
     for (let i = 0; i < 120; i++) {
@@ -594,7 +584,7 @@ describe("createSyncClient", () => {
       expect(live.created[0]!.sent.at(-1)).toBe("ping");
       live.created[0]!.message("pong");
     }
-    expect(requests).toBe(1);
+    expect(requests()).toBe(1);
 
     // An unanswered ping drops the dead socket within pongTimeout and opens a replacement.
     jest.advanceTimersByTime(30_000);
@@ -607,33 +597,17 @@ describe("createSyncClient", () => {
 
   test("a live greeting with the current head and space skips a pull on open, while a newer head or space pulls", async () => {
     jest.useFakeTimers();
-    const { fetch, space } = server();
-    let requests = 0;
-    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests++;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const a = peer(fetch);
-    insert(a.db, "n1", "initial");
-    await a.client.sync();
-
-    const live = sockets();
-    const b = peer(counting, { WebSocket: live.Socket });
-    await b.client.sync();
-    expect(requests).toBe(1);
-
     // Warm connect at current (head, space): greeting suppresses the fallback pull.
-    b.client.start();
-    live.created[0]!.open();
-    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    const { b, space, socket: live, requests } = await greeted();
+    expect(requests()).toBe(1);
     jest.advanceTimersByTime(5_000);
-    expect(requests).toBe(1);
+    expect(requests()).toBe(1);
 
     // A different space on a later greeting forces a pull immediately.
     const pulled = settled(b.client);
     live.created[0]!.message(JSON.stringify({ head: space.head(), space: "other-space" }));
     await pulled;
-    expect(requests).toBe(2);
+    expect(requests()).toBe(2);
 
     // An older server that sends no greeting on open still falls back to a pull after 1 s.
     live.created[0]!.dispatchEvent(new Event("close"));
@@ -641,12 +615,12 @@ describe("createSyncClient", () => {
     jest.advanceTimersByTime(1_000);
     // The reconnect attempt triggers its own fallback pull; settle it before testing the open greeting grace.
     await reconnected;
-    const beforeOpen = requests;
+    const beforeOpen = requests();
     live.created[1]!.open();
     const graced = settled(b.client);
     jest.advanceTimersByTime(1_000);
     await graced;
-    expect(requests).toBe(beforeOpen + 1);
+    expect(requests()).toBe(beforeOpen + 1);
   });
 
   test("a head nudge heard mid-sync does not queue a redundant empty pull when the sync reaches that head", async () => {
@@ -681,21 +655,7 @@ describe("createSyncClient", () => {
   });
 
   test("changes on the live socket that start at the cursor are applied without a request, and others are pulled", async () => {
-    const { fetch, live, space } = server();
-    let requests = 0;
-    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests++;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const a = peer(fetch);
-    insert(a.db, "n1", "one");
-    await a.client.sync();
-    const socket = sockets();
-    const b = peer(counting, { WebSocket: socket.Socket });
-    await b.client.sync();
-    b.client.start();
-    socket.created[0]!.open();
-    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    const { a, b, live, space, socket, requests } = await greeted();
 
     a.db.exec("UPDATE notes SET title = 'edited' WHERE id = 'n1'");
     await a.client.sync();
@@ -704,7 +664,7 @@ describe("createSyncClient", () => {
     expect(await changed).toEqual(new Set(["notes"]));
     expect(b.rows()).toEqual([{ id: "n1", title: "edited", done: 0 }]);
     expect(b.client.status().cursor).toBe(space.head());
-    expect(requests).toBe(1);
+    expect(requests()).toBe(1);
 
     // The socket missed one commit, so the next message starts past the cursor.
     insert(a.db, "n2", "two");
@@ -714,28 +674,14 @@ describe("createSyncClient", () => {
     const pulled = settled(b.client);
     socket.created[0]!.message(live());
     await pulled;
-    expect(requests).toBe(2);
+    expect(requests()).toBe(2);
     expect(b.rows()).toEqual(a.rows());
   });
 
   test("a series heard on the live socket is stored as the text its writer stored, and one that cannot be read is pulled", async () => {
-    const { fetch, space } = server();
-    let requests = 0;
-    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests++;
-      return fetch(input, init);
-    }) as typeof fetch;
     const series = (first: number) =>
       JSON.stringify(Array.from({ length: 60 }, (_, n) => [first + n * 120, 60 + (n % 5)]));
-    const a = peer(fetch);
-    insert(a.db, "n1", "one");
-    await a.client.sync();
-    const socket = sockets();
-    const b = peer(counting, { WebSocket: socket.Socket });
-    await b.client.sync();
-    b.client.start();
-    socket.created[0]!.open();
-    socket.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
+    const { a, b, space, socket, requests } = await greeted();
     const heard = (title: string) => {
       const from = space.head();
       a.db.exec("UPDATE notes SET title = ? WHERE id = 'n1'", [title]);
@@ -752,7 +698,7 @@ describe("createSyncClient", () => {
     );
     await changed;
     expect(b.rows()).toEqual([{ id: "n1", title: series(1_765_200_000), done: 0 }]);
-    expect(requests).toBe(1);
+    expect(requests()).toBe(1);
 
     const second = await heard(series(1_765_300_000));
     const pulled = settled(b.client);
@@ -761,7 +707,7 @@ describe("createSyncClient", () => {
     );
     await pulled;
     expect(b.rows()).toEqual([{ id: "n1", title: series(1_765_300_000), done: 0 }]);
-    expect(requests).toBe(2);
+    expect(requests()).toBe(2);
   });
 
   test("changes heard on the live socket during a sync are applied when it settles, without another request", async () => {
@@ -830,28 +776,13 @@ describe("createSyncClient", () => {
 
   test("wake probes an open up-to-date socket with a ping instead of firing an HTTP pull", async () => {
     jest.useFakeTimers();
-    const { fetch, space } = server();
-    let requests = 0;
-    const counting = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      requests++;
-      return fetch(input, init);
-    }) as typeof fetch;
-    const a = peer(fetch);
-    insert(a.db, "n1", "one");
-    await a.client.sync();
-
-    const live = sockets();
-    const b = peer(counting, { WebSocket: live.Socket, maxBackoff: 100, pingInterval: 30_000 });
-    await b.client.sync();
-    b.client.start();
-    live.created[0]!.open();
-    live.created[0]!.message(JSON.stringify({ head: space.head(), space: space.space() }));
-    expect(requests).toBe(1);
+    const { b, socket: live, requests } = await greeted({ maxBackoff: 100, pingInterval: 30_000 });
+    expect(requests()).toBe(1);
 
     b.client.wake();
     expect(live.created[0]!.sent).toEqual(["ping"]);
     live.created[0]!.message("pong");
     jest.advanceTimersByTime(10_000);
-    expect(requests).toBe(1);
+    expect(requests()).toBe(1);
   });
 });

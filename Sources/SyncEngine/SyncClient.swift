@@ -259,8 +259,6 @@ public final class SyncClient {
             status = .failed("Paused until \(paused.ISO8601Format()) (quota)")
             return
         }
-        let clearStore = store
-        try? await database.write { try clearStore.setNotBefore(nil, $0) }
         guard let token = token() else {
             unauthorized()
             return

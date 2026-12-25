@@ -197,6 +197,19 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
     return notBefore;
   }
 
+  // What a started client does once a quota pause is over.
+  function resumeLive() {
+    const state = live;
+    if (!state || unauthorized) return;
+    retryBackoff = firstBackoff;
+    state.backoff = firstBackoff;
+    if (!state.socket && !state.reconnect) {
+      startDisconnectedPull(state);
+      connect(state);
+    }
+    background();
+  }
+
   function scheduleCooldownWake(until: number) {
     clearCooldownTimer();
     if (!live) return;
@@ -208,15 +221,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
         scheduleCooldownWake(remaining);
         return;
       }
-      const state = live;
-      if (!state || unauthorized) return;
-      retryBackoff = firstBackoff;
-      state.backoff = firstBackoff;
-      if (!state.socket && !state.reconnect) {
-        startDisconnectedPull(state);
-        connect(state);
-      }
-      background();
+      resumeLive();
     }, Math.min(delay, MAX_TIMEOUT_MS));
   }
 
@@ -596,19 +601,11 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       clearTimeout(state.reconnect);
       state.reconnect = null;
       connect(state);
-      if (hadRetry || needsLocalSync()) background();
-      return;
-    }
-    if (!state.socket) {
+    } else if (!state.socket) {
       startDisconnectedPull(state);
       connect(state);
-      if (hadRetry || needsLocalSync()) background();
-      return;
-    }
-    if (state.socket.readyState === Socket.OPEN) {
+    } else if (state.socket.readyState === Socket.OPEN) {
       probeSocket(state);
-      if (hadRetry || needsLocalSync()) background();
-      return;
     }
     if (hadRetry || needsLocalSync()) background();
   }
@@ -682,8 +679,6 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       clearRetry();
       clearCooldownTimer();
       clearDisconnectedPull(state);
-      clearOpenSync(state);
-      clearProbe(state);
       for (const timer of state.timers) clearInterval(timer);
       if (state.reconnect) clearTimeout(state.reconnect);
       globalThis.removeEventListener?.("online", wake);
@@ -708,15 +703,7 @@ export function createSyncClient(options: SyncClientOptions): SyncClient {
       clearCooldownTimer();
       core.setNotBefore(null);
       announce();
-      const state = live;
-      if (!state || unauthorized) return;
-      retryBackoff = firstBackoff;
-      state.backoff = firstBackoff;
-      if (!state.socket && !state.reconnect) {
-        startDisconnectedPull(state);
-        connect(state);
-      }
-      background();
+      resumeLive();
     },
     status,
     onChange(listener) {
